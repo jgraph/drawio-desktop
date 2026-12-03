@@ -84,23 +84,34 @@ ipcRenderer.on('fileChanged', (event, resp) =>
 	}
 });
 
+function request(msg, callback, error)
+{
+	msg.reqId = reqId++;
+	reqInfo[msg.reqId] = {callback: callback, error: error};
+
+	//TODO Maybe a special function for this better than this hack?
+	//File watch special case where the callback is called multiple times
+	if (msg.action == 'watchFile')
+	{
+		fileChangedListeners[msg.path] = msg.listener;
+		delete msg.listener;
+	}
+
+	ipcRenderer.send('rendererReq', msg);
+};
+
 contextBridge.exposeInMainWorld(
     'electron', {
-        request: (msg, callback, error) => 
+        request: request,
+		// Calls one of the callbacks with the answer of this export. The error
+		// is undefined if the export has no message for it.
+		exportDiagram: function(params, callback, error)
 		{
-			msg.reqId = reqId++;
-			reqInfo[msg.reqId] = {callback: callback, error: error};
-
-			//TODO Maybe a special function for this better than this hack?
-			//File watch special case where the callback is called multiple times
-			if (msg.action == 'watchFile')
+			request({action: 'export', params: params}, callback, function(msg, e)
 			{
-				fileChangedListeners[msg.path] = msg.listener;
-				delete msg.listener;
-			}
-
-			ipcRenderer.send('rendererReq', msg);
-        },
+				error(msg ? e : undefined);
+			});
+		},
 		registerMsgListener: function(action, callback)
 		{
 			ipcRenderer.on(action, function(event, args)

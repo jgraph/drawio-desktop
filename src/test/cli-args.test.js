@@ -2,7 +2,7 @@
 // Run with: npm test
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseDrawioArgs, parseBool, argsRange } from '../main/args.js';
+import { parseDrawioArgs, parseBool, argsRange, validFormatRegExp, formatHelp, getSvgExportArgs } from '../main/args.js';
 
 function parse(args)
 {
@@ -198,12 +198,13 @@ describe('boolean flags', () =>
 });
 
 // ─── Format validation ───────────────────────────────────────────────────────
-// Note: commander v14 with a RegExp parseArg silently falls back to the default
-// value when the input does not match — it does NOT throw an error.
+// An unknown -f value is kept as given and the export fails on it (electron.js
+// tests it against validFormatRegExp). It used to fall back to pdf, as
+// commander v14 did, so -f json wrote a PDF [jgraph/drawio-desktop#2591]
 
 describe('--format / -f', () =>
 {
-	const validFormats = ['pdf', 'svg', 'png', 'jpeg', 'jpg', 'xml', 'html'];
+	const validFormats = ['pdf', 'svg', 'png', 'jpeg', 'jpg', 'xml', 'html', 'json'];
 
 	for (const fmt of validFormats)
 	{
@@ -211,17 +212,25 @@ describe('--format / -f', () =>
 		{
 			assert.equal(parse(['-f', fmt]).opts.format, fmt);
 			assert.equal(parse(['--format', fmt]).opts.format, fmt);
+			assert.ok(validFormatRegExp.test(fmt));
 		});
 	}
 
-	test('invalid format falls back to default (pdf)', () =>
+	test('invalid format is kept for the export to reject (gif)', () =>
 	{
-		assert.equal(parse(['-f', 'gif']).opts.format, 'pdf');
+		assert.equal(parse(['-f', 'gif']).opts.format, 'gif');
+		assert.ok(!validFormatRegExp.test('gif'));
 	});
 
-	test('invalid format (txt) falls back to default (pdf)', () =>
+	test('invalid format is kept for the export to reject (txt)', () =>
 	{
-		assert.equal(parse(['-f', 'txt']).opts.format, 'pdf');
+		assert.equal(parse(['-f', 'txt']).opts.format, 'txt');
+		assert.ok(!validFormatRegExp.test('txt'));
+	});
+
+	test('-f with no value keeps the default (pdf)', () =>
+	{
+		assert.equal(parse(['-x', '-f']).opts.format, 'pdf');
 	});
 });
 
@@ -467,6 +476,30 @@ describe('-l / --layers', () =>
 	});
 });
 
+// --all-layers-bounds keeps the bounds of all layers in an export of some
+// layers, so per-layer images line up (hediet/vscode-drawio#559)
+
+describe('--all-layers-bounds', () =>
+{
+	test('is off by default', () =>
+	{
+		assert.equal(parse([]).opts.allLayersBounds, undefined);
+	});
+
+	test('sets allLayersBounds and does not consume a following positional', () =>
+	{
+		const { opts, args } = parse(['-x', '-l', '1', '--all-layers-bounds', 'in.drawio']);
+		assert.equal(opts.allLayersBounds, true);
+		assert.equal(opts.layers, '1');
+		assert.deepEqual(args, ['in.drawio']);
+	});
+
+	test('is listed in the help', () =>
+	{
+		assert.match(formatHelp('1.0.0'), /^  --all-layers-bounds {4,}keeps the bounds of all layers/m);
+	});
+});
+
 // ─── Output / paths ──────────────────────────────────────────────────────────
 
 describe('-o / --output', () =>
@@ -656,6 +689,55 @@ describe('--embed-svg-fonts', () =>
 	test('true enables font embedding', () =>
 	{
 		assert.equal(parse(['--embed-svg-fonts', 'true']).opts.embedSvgFonts, true);
+	});
+});
+
+// ─── SVG only export options ─────────────────────────────────────────────────
+// The CLI passes these to the export page (js/export.js of drawio) for SVG
+// output only. The format is the same for all files of a run, so other formats
+// get one warning per run instead of one per file
+
+describe('--optimize-svg', () =>
+{
+	test('sets optimizeSvg to true, absent by default', () =>
+	{
+		assert.equal(parse(['--optimize-svg']).opts.optimizeSvg, true);
+		assert.equal(parse([]).opts.optimizeSvg, undefined);
+	});
+
+	test('passes optimizeSvg 1 to the export page for SVG', () =>
+	{
+		const { opts } = parse(['-x', '-f', 'svg', '--optimize-svg']);
+		assert.deepEqual(getSvgExportArgs(opts, 'svg'), { args: { optimizeSvg: '1' }, warning: null });
+	});
+
+	test('passes nothing for SVG without the flag, as before', () =>
+	{
+		assert.deepEqual(getSvgExportArgs(parse(['-x', '-f', 'svg']).opts, 'svg'), { args: {}, warning: null });
+	});
+
+	for (const format of ['pdf', 'png', 'jpg', 'jpeg', 'xml', 'html', 'json'])
+	{
+		test(`does nothing for ${format} and warns`, () =>
+		{
+			const { args, warning } = getSvgExportArgs(parse(['-x', '--optimize-svg']).opts, format);
+			assert.deepEqual(args, {});
+			assert.equal(warning, `Warning: ignored for ${format} export (SVG format only): --optimize-svg`);
+		});
+	}
+
+	test('no warning for other formats without the flag', () =>
+	{
+		assert.equal(getSvgExportArgs(parse(['-x', '--embed-svg-images']).opts, 'png').warning, null);
+	});
+
+	test('is in the help text next to the other SVG export flags', () =>
+	{
+		const help = formatHelp('0.0.0').split('\n');
+		const row = help.findIndex(l => /^\s+--optimize-svg\s/.test(l));
+		assert.ok(row > 0, 'help lists --optimize-svg');
+		assert.match(help[row], /SVG format only/);
+		assert.match(help[row - 1], /--embed-svg-metadata/);
 	});
 });
 

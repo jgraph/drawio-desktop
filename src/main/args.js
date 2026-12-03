@@ -1,11 +1,13 @@
-export const validFormatRegExp = /^(pdf|svg|png|jpeg|jpg|xml|html)$/;
+export const validFormatRegExp = /^(pdf|svg|png|jpeg|jpg|xml|html|json)$/;
 
 export function parseBool(val) { return val === 'true'; }
 
 export function argsRange(val) { return val.split('..').map(n => parseInt(n, 10) - 1); }
 
-// Each entry: { short?, long, key, valueLabel?, takesValue?, parse?, default?, desc }
+// Each entry: { short?, long, key, valueLabel?, takesValue?, parse?, default?, svgExportArg?, desc }
 // parse(rawString) must return null/undefined to signal "use default" (e.g. regex mismatch).
+// svgExportArg names the argument of the export page (js/export.js of drawio) for an
+// option of the SVG export alone, see getSvgExportArgs.
 const OPTION_DEFS = [
 	{ short: '-c', long: '--create',           key: 'create',
 	  desc: 'creates a new empty file if no file is passed' },
@@ -23,9 +25,10 @@ const OPTION_DEFS = [
 	  valueLabel: '<output file/folder>',
 	  desc: 'specify the output file/folder. If omitted, the input file name is used for output with the specified format as extension' },
 	{ short: '-f', long: '--format',           key: 'format',         takesValue: true,
-	  valueLabel: '<format>',
-	  parse: v => validFormatRegExp.test(v) ? v : null,               default: 'pdf',
-	  desc: 'if output file name extension is specified, this option is ignored (file type is determined from output extension, possible export formats are pdf, png, jpg, svg, xml, and html)' },
+	  // No parse: an unknown format reaches the export, which fails on it
+	  // instead of writing a PDF [jgraph/drawio-desktop#2591]
+	  valueLabel: '<format>',                                          default: 'pdf',
+	  desc: 'if output file name extension is specified, this option is ignored (file type is determined from output extension, possible export formats are pdf, png, jpg, svg, xml, html and json)' },
 	{              long: '--layout',            key: 'layout',         takesValue: true,
 	  valueLabel: '<name|json>',
 	  desc: 'run a layout on the diagram after opening it (applies on open and before export). Either a preset name (verticalFlow, horizontalFlow, verticalTree, horizontalTree, radialTree, organic) or a custom-layout JSON array as used by the Layout dialog, e.g. [{"layout":"elkLayered","config":{"elk.direction":"RIGHT"}}], for layout sequences and per-layout options' },
@@ -42,7 +45,7 @@ const OPTION_DEFS = [
 	{ short: '-t', long: '--transparent',      key: 'transparent',
 	  desc: 'set transparent background for PNG and SVG' },
 	{ short: '-e', long: '--embed-diagram',    key: 'embedDiagram',
-	  desc: 'includes a copy of the diagram (for PNG, SVG and PDF formats only)' },
+	  desc: 'includes a copy of the diagram (for PNG, SVG, PDF and JSON formats only)' },
 	{              long: '--embed-svg-images', key: 'embedSvgImages',
 	  desc: 'Embed Images in SVG file (for SVG format only)' },
 	{              long: '--embed-svg-fonts',  key: 'embedSvgFonts',  takesValue: true,
@@ -51,6 +54,8 @@ const OPTION_DEFS = [
 	  desc: 'Embed Fonts in SVG file (for SVG format only). Default is true' },
 	{              long: '--embed-svg-metadata', key: 'embedSvgMetadata',
 	  desc: 'Embed Cell Metadata (shape and connector properties as data-meta-* attributes) in SVG file (for SVG format only)' },
+	{              long: '--optimize-svg',     key: 'optimizeSvg',    svgExportArg: 'optimizeSvg',
+	  desc: 'Optimize the SVG file: smaller and looks the same in browsers, keeps the diagram of --embed-diagram (for SVG format only). Apps that cannot show HTML labels, such as Office and Inkscape, show no text for them' },
 	{ short: '-b', long: '--border',           key: 'border',         takesValue: true,
 	  valueLabel: '<border>',
 	  parse: parseInt,
@@ -74,18 +79,20 @@ const OPTION_DEFS = [
 	  parse: v => /^(diagram|page)$/.test(v) ? v : null,               default: 'diagram',
 	  desc: 'export size mode (for png, jpg and svg formats): diagram [default] crops the output to the diagram content, page exports the full page(s) the diagram is on, as with the Size option in the export dialog' },
 	{ short: '-a', long: '--all-pages',        key: 'allPages',
-	  desc: 'export all pages (for PDF, HTML and SVG formats; SVG output shows the first page and the others via SVG views, eg. file.svg#Page-2)' },
+	  desc: 'export all pages (for PDF, HTML, SVG and JSON formats; SVG output shows the first page and the others via SVG views, eg. file.svg#Page-2)' },
 	{ short: '-p', long: '--page-index',       key: 'pageIndex',      takesValue: true,
 	  valueLabel: '<pageIndex>',
 	  parse: i => parseInt(i) - 1,
-	  desc: 'selects a specific page (1-based); if not specified and the format is an image, the first page is selected' },
+	  desc: 'selects a specific page (1-based); if not specified and the format is an image or JSON, the first page is selected' },
 	{ short: '-l', long: '--layers',           key: 'layers',         takesValue: true,
 	  valueLabel: '<comma separated layer indexes>',
 	  desc: 'selects which layers to export (applies to all pages), if not specified, all layers are selected' },
+	{              long: '--all-layers-bounds', key: 'allLayersBounds',
+	  desc: 'keeps the bounds of all layers of the page (also those hidden in the file) when only some layers are exported, so that per-layer images (--layers) have the same size and line up' },
 	{ short: '-g', long: '--page-range',       key: 'pageRange',      takesValue: true,
 	  valueLabel: '<from>..<to>',
 	  parse: argsRange,
-	  desc: 'selects a page range (1-based, for PDF format only)' },
+	  desc: 'selects a page range (1-based, for PDF and JSON formats only)' },
 	{ short: '-u', long: '--uncompressed',     key: 'uncompressed',
 	  desc: 'Uncompressed XML output (for XML and SVG format only)' },
 	{ short: '-z', long: '--zoom',             key: 'zoom',           takesValue: true,
@@ -176,6 +183,44 @@ export function formatHelp(version)
 	}
 
 	return lines.join('\n');
+}
+
+/**
+ * Returns the arguments of the export page for the options of the SVG export
+ * alone (svgExportArg in OPTION_DEFS) in opts: for SVG output { args } with
+ * '1' for a flag and the value of an option with a value, for other formats no
+ * args and a warning that names the given options, else warning is null.
+ *
+ * The format is the same for all files of a run, so the caller warns once.
+ * Only options given on the command line count: an option with a value that
+ * is added here, such as the image size of the SVG export once drawio has it,
+ * has no default in OPTION_DEFS, so that other formats do not warn without it.
+ */
+export function getSvgExportArgs(opts, format)
+{
+	const args = {};
+	const ignored = [];
+
+	for (const def of OPTION_DEFS)
+	{
+		const value = def.svgExportArg ? opts[def.key] : null;
+
+		if (value == null || value === false) continue;
+
+		if (format === 'svg')
+		{
+			args[def.svgExportArg] = (value === true) ? '1' : value;
+		}
+		else
+		{
+			ignored.push(def.long);
+		}
+	}
+
+	return {
+		args,
+		warning: (ignored.length > 0) ? `Warning: ignored for ${format} export (SVG format only): ${ignored.join(', ')}` : null
+	};
 }
 
 /**

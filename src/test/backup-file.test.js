@@ -8,6 +8,8 @@ import vm from 'vm';
 import { pathToFileURL } from 'url';
 import { writeBackupFile } from '../main/backup-file.js';
 import { ConfigPathGrants } from '../main/config-paths.js';
+import { isInsideFolders, appFolderError } from '../main/folder-guard.js';
+import { getNativeForms } from '../main/blessed-paths.js';
 
 const original = '<mxfile><diagram name="ATTACKER-CONTROLLED-BACKUP-MARKER"/></mxfile>';
 const edited = '<mxfile><diagram name="USER-EDIT"/></mxfile>';
@@ -43,6 +45,7 @@ function fixture(t)
 	const files = Object.create(fs.promises);
 	const context = vm.createContext({
 		fs, fsProm: files, path, Buffer, TextDecoder, writeBackupFile,
+		isInsideFolders, appFolderError, getNativeForms, blessedPathsConversion: null, store: null,
 		app: {getPath: () => userData}, appBaseDir: appDir + path.sep,
 		blessedPaths: new Set(), configPathGrants: new ConfigPathGrants(fs, null, async () => true),
 		persistBlessedPaths: () => {},
@@ -86,25 +89,61 @@ function symlink(t, target, linkPath, type = 'file')
 // Windows maps a network drive (Z: to \\server\share) in the path root, which
 // Node's JS walker fs.realpathSync steps over, so it keeps Z:\ where the native
 // realpath returns \\server\share [jgraph/drawio-desktop#2559]. A directory
-// link stands in for the drive, and this walker keeps it as given.
+// link stands in for the drive. This walker keeps it as given and resolves the
+// links below it, as the JS walker does with a real drive.
 function mapDrive(f)
 {
 	const drive = path.join(f.root, 'Z');
 	fs.symlinkSync(f.directory, drive, 'junction');
 	const walker = (p, options) =>
 	{
-		if (path.resolve(p).startsWith(drive + path.sep))
+		const resolved = path.resolve(p);
+
+		if (resolved.startsWith(drive + path.sep))
 		{
-			fs.statSync(p); // Missing files throw ENOENT as in the real walker
-			return path.resolve(p);
+			// Missing files throw ENOENT as in the real walker
+			const real = fs.realpathSync(path.join(f.directory, path.relative(drive, resolved)), options);
+			const rest = path.relative(f.directory, real);
+			return (rest.startsWith('..') || path.isAbsolute(rest)) ? real : path.join(drive, rest);
 		}
 
 		return fs.realpathSync(p, options);
 	};
 	walker.native = fs.realpathSync.native;
-	f.context.fs = Object.assign(Object.create(fs), {realpathSync: walker});
+	const walkerAsync = (p, options, callback) =>
+	{
+		if (typeof options === 'function')
+		{
+			callback = options;
+			options = undefined;
+		}
+
+		let real;
+
+		try
+		{
+			real = walker(p, options);
+		}
+		catch (e)
+		{
+			callback(e);
+			return;
+		}
+
+		callback(null, real);
+	};
+	walkerAsync.native = fs.realpath.native;
+	f.context.fs = Object.assign(Object.create(fs), {realpathSync: walker, realpath: walkerAsync});
 	f.context.blessedPaths.clear();
 	return drive;
+}
+
+// What 31.5.2 and older remembered for a file opened through the file picker:
+// the lexical path and the JS walker's realpath
+function blessLikeOldVersions(f, p)
+{
+	f.context.blessedPaths.add(path.resolve(p));
+	f.context.blessedPaths.add(f.context.fs.realpathSync(path.resolve(p)));
 }
 
 describe('GUI save authorisation', () =>
@@ -210,6 +249,104 @@ describe('GUI save authorisation', () =>
 		assert.equal(fs.readFileSync(path.join(f.directory, 'new.drawio'), 'utf8'), original);
 	});
 
+	// 31.5.3 and later bless the native form, so a file that 31.5.2 remembered
+	// on a mapped drive needed opening once more [jgraph/drawio-desktop#2559]
+	test('converts the paths 31.5.2 remembered on a mapped network drive', async (t) =>
+	{
+		const f = fixture(t);
+		const picked = path.join(mapDrive(f), 'poc.drawio');
+		blessLikeOldVersions(f, picked);
+		await assert.rejects(f.context.assertReadablePath(null, picked), /path not authorised/);
+		await f.context.convertBlessedPaths();
+		assert.deepEqual(Array.from(f.context.blessedPaths), [f.diagram]);
+		await f.context.assertReadablePath(null, picked);
+		await f.context.saveFile({path: picked, encoding: 'utf8'}, edited, fs.statSync(picked), false);
+		assert.equal(fs.readFileSync(f.diagram, 'utf8'), edited);
+		assert.equal(fs.readFileSync(f.backup, 'utf8'), original);
+		const draft = await f.context.saveDraft({path: picked}, edited);
+		assert.deepEqual(Array.from(await f.context.getFileDrafts(null, {path: picked}), d => d.path), [draft]);
+	});
+
+	test('a check before the conversion of remembered paths is done waits for it', async (t) =>
+	{
+		const f = fixture(t);
+		const drive = mapDrive(f);
+		const picked = path.join(drive, 'poc.drawio');
+		blessLikeOldVersions(f, picked);
+		// Starts after the checks, as with many paths on a slow drive
+		let converted = false;
+		f.context.blessedPathsConversion = new Promise(resolve => setTimeout(resolve, 50)).then(async () =>
+		{
+			await f.context.convertBlessedPaths();
+			converted = true;
+		});
+		// The backup is not remembered itself, only the file next to it
+		await f.context.assertWritablePath(path.join(drive, '.$poc.drawio.bkp'));
+		assert.equal(converted, true);
+		await f.context.assertReadablePath(null, picked);
+		await f.context.assertWritablePath(picked);
+	});
+
+	// Seen on Windows: a mapped drive whose server stopped answering held the
+	// conversion for minutes, and with it Open Recent of a file on a subst drive
+	test('a remembered path does not wait for the conversion of the others', async (t) =>
+	{
+		const f = fixture(t);
+		const picked = path.join(mapDrive(f), 'poc.drawio');
+		blessLikeOldVersions(f, picked);
+		f.context.blessedPathsConversion = new Promise(() => {});
+		let timer;
+		const waited = new Promise((resolve, reject) =>
+		{
+			timer = setTimeout(() => reject(new Error('waited for the conversion of the other paths')), 1000);
+		});
+		t.after(() => clearTimeout(timer));
+		await Promise.race([f.context.assertReadablePath(null, picked), waited]);
+		await Promise.race([f.context.assertWritablePath(picked), waited]);
+		assert.deepEqual(Array.from(f.context.blessedPaths), [f.diagram]);
+		const other = path.join(f.directory, 'other.drawio');
+		fs.writeFileSync(other, original);
+		await assert.rejects(Promise.race([f.context.assertReadablePath(null, other), waited]),
+			/waited for the conversion/);
+	});
+
+	// Seen on Windows: a mapped drive that was offline at the first start kept
+	// its files refused after it was back, as the conversion was marked done
+	test('tries the remembered paths it could not check again at the next start', async (t) =>
+	{
+		const f = fixture(t);
+		const picked = path.join(mapDrive(f), 'poc.drawio');
+		blessLikeOldVersions(f, picked);
+		const settings = new Map();
+		f.context.store = {get: (key) => settings.get(key), set: (key, value) => settings.set(key, value)};
+		f.files.realpath = async (p) =>
+		{
+			throw Object.assign(new Error('UNKNOWN: unknown error, realpath \'' + p + '\''), {code: 'UNKNOWN'});
+		};
+		await f.context.startBlessedPathsConversion();
+		assert.deepEqual(Array.from(f.context.blessedPaths), [picked]);
+		assert.equal(settings.get('blessedPathsNativeMigrated'), undefined);
+		delete f.files.realpath;
+		await f.context.startBlessedPathsConversion();
+		assert.deepEqual(Array.from(f.context.blessedPaths), [f.diagram]);
+		assert.equal(settings.get('blessedPathsNativeMigrated'), true);
+		assert.equal(f.context.startBlessedPathsConversion(), null);
+		await f.context.assertReadablePath(null, picked);
+	});
+
+	test('does not convert a remembered path that is a link to another file now', async (t) =>
+	{
+		const f = fixture(t);
+		const picked = path.join(mapDrive(f), 'poc.drawio');
+		blessLikeOldVersions(f, picked);
+		fs.unlinkSync(f.diagram);
+		if (!symlink(t, f.target, f.diagram)) return;
+		await f.context.convertBlessedPaths();
+		await assert.rejects(f.context.assertReadablePath(null, picked), /path not authorised/);
+		await assert.rejects(f.context.writeFile(picked, edited, 'utf8'), /path not authorised/);
+		assert.equal(fs.readFileSync(f.target, 'utf8'), sentinel);
+	});
+
 	test('does not authorise a retargeted file on a mapped network drive', async (t) =>
 	{
 		const f = fixture(t);
@@ -283,14 +420,71 @@ describe('GUI save authorisation', () =>
 	test('retains the app and userData write exclusions even for blessed paths', async (t) =>
 	{
 		const f = fixture(t);
-		for (const dir of [f.appDir, f.userData])
+		for (const [dir, message] of [[f.appDir, /own program folder/], [f.userData, /path not authorised/]])
 		{
 			const protectedFile = path.join(dir, 'file.drawio');
 			fs.writeFileSync(protectedFile, original);
 			f.context.blessPath(protectedFile);
-			await assert.rejects(f.context.writeFile(protectedFile, edited, 'utf8'), /path not authorised/);
+			await assert.rejects(f.context.writeFile(protectedFile, edited, 'utf8'), message);
 			assert.equal(fs.readFileSync(protectedFile, 'utf8'), original);
 		}
+	});
+
+	// A zip or portable copy unpacked into a folder that also holds the
+	// diagrams refused them with only "path not authorised" [jgraph/drawio#5631]
+	test('refuses files in the program folder with a message that says what to do', async (t) =>
+	{
+		const f = fixture(t);
+		const inApp = path.join(f.appDir, 'diagram.drawio');
+		fs.writeFileSync(inApp, original);
+		f.context.blessPath(inApp);
+		const message = 'draw.io can\'t open or save files inside its own program folder (' +
+			f.appDir + '). Please choose another folder.';
+		await assert.rejects(f.context.assertReadablePath(null, inApp), {message});
+		await assert.rejects(f.context.saveFile({path: inApp, encoding: 'utf8'}, edited, fs.statSync(inApp), false), {message});
+		const newFile = path.join(f.appDir, 'new.drawio');
+		f.context.blessPath(newFile);
+		await assert.rejects(f.context.saveFile({path: newFile, encoding: 'utf8'}, original, null, false), {message});
+		assert.equal(fs.readFileSync(inApp, 'utf8'), original);
+		assert.equal(fs.existsSync(newFile), false);
+		await assert.rejects(f.context.writeFile(path.join(f.appDir, 'version.dll'), edited, 'utf8'), {message});
+		assert.equal(fs.existsSync(path.join(f.appDir, 'version.dll')), false);
+		// A folder next to it whose name starts with the same letters is not inside
+		const sibling = path.join(f.root, 'app2', 'diagram.drawio');
+		fs.mkdirSync(path.dirname(sibling));
+		fs.writeFileSync(sibling, original);
+		f.context.blessPath(sibling);
+		await f.context.saveFile({path: sibling, encoding: 'utf8'}, edited, fs.statSync(sibling), false);
+		assert.equal(fs.readFileSync(sibling, 'utf8'), edited);
+	});
+
+	// Windows started from a shortcut or a command line in other capitals names
+	// the app's folder in them, where the native realpath of a file has the
+	// capitals on disk, so the check missed every file in the folder
+	test('refuses the program and userData folders named in other capitals on Windows', async (t) =>
+	{
+		const f = fixture(t);
+		f.context.isWin = true;
+		f.context.appBaseDir = path.join(f.root, 'APP') + path.sep;
+		f.context.app = {getPath: () => path.join(f.root, 'USER-DATA')};
+		for (const [dir, message] of [[f.appDir, /own program folder/], [f.userData, /path not authorised/]])
+		{
+			const protectedFile = path.join(dir, 'file.drawio');
+			fs.writeFileSync(protectedFile, original);
+			f.context.blessPath(protectedFile);
+			await assert.rejects(f.context.writeFile(protectedFile, edited, 'utf8'), message);
+			assert.equal(fs.readFileSync(protectedFile, 'utf8'), original);
+		}
+	});
+
+	test('refuses the program folder reached through a mapped network drive', async (t) =>
+	{
+		const f = fixture(t);
+		f.context.appBaseDir = mapDrive(f) + path.sep;
+		f.context.blessPath(f.diagram);
+		await assert.rejects(f.context.assertReadablePath(null, f.diagram), /own program folder/);
+		await assert.rejects(f.save(), /own program folder/);
+		assert.equal(fs.readFileSync(f.diagram, 'utf8'), original);
 	});
 
 	test('retains regular file saves on filesystems without realpath support', async (t) =>

@@ -1,0 +1,588 @@
+// Shows the editor's own menus (File, Edit, View...) in the macOS menu bar
+// [jgraph/drawio-desktop#2551]. Each window sends its menus as a tree whenever
+// they change, the menu bar shows those of the focused window, and a click goes
+// back to the window that sent the item.
+// No Electron imports, Menu is injected, so it is unit testable.
+
+// Commands that go to whatever has the keyboard (a text field, the save panel,
+// the diagram), so macOS needs an item with this shortcut for each of them
+const editCommands = {
+	undo: {action: 'undo:', accelerator: 'Command+Z'},
+	redo: {action: 'redo:', accelerator: 'Command+Shift+Z'},
+	cut: {action: 'cut:', accelerator: 'Command+X'},
+	copy: {action: 'copy:', accelerator: 'Command+C'},
+	paste: {action: 'paste:', accelerator: 'Command+V'},
+	selectAll: {action: 'selectAll:', accelerator: 'Command+A'}
+};
+
+// Shortcuts of other items in the menu bar, an item of the editor must not take
+// them
+const reservedAccelerators = ['Command+Q', 'Command+W', 'Command+H', 'Command+Alt+H'].concat(
+	Object.values(editCommands).map(command => command.accelerator));
+
+// Time for a busy page to leave a shortcut to the menu bar, or to answer
+const maxPageDelay = 5000;
+
+const modifiers = ['Command', 'Control', 'Alt', 'Shift'];
+
+const modifierNames = new Map([['⌘', 'Command'], ['Cmd', 'Command'], ['⌃', 'Control'],
+	['Ctrl', 'Control'], ['⌥', 'Alt'], ['Alt', 'Alt'], ['⇧', 'Shift'], ['Shift', 'Shift']]);
+
+// Returns the Electron accelerator for a shortcut as the editor shows it, eg.
+// ⌘+⇧+S, or null for those that cannot be one. Accelerators cannot be shown
+// without being registered on macOS, so those without Command are left out: they
+// are keys that type something (D for a rectangle, ⌥+⇧+K) or that text fields
+// need (Delete)
+export function getAccelerator(shortcut)
+{
+	if (typeof shortcut !== 'string') return null;
+
+	const parts = shortcut.split('+');
+	const key = parts.pop();
+	const used = new Set(parts.map(part => modifierNames.get(part)));
+
+	if (!/^[A-Z0-9.,]$/.test(key) || used.has(undefined) ||
+		used.size != parts.length || !used.has('Command'))
+	{
+		return null;
+	}
+
+	return modifiers.filter(modifier => used.has(modifier)).concat(key).join('+');
+}
+
+// Returns what an accelerator and the key press for it have in common. With Alt, the
+// key of the press is a special character, so that only the modifiers count
+function getPressId(modifierKeys, key)
+{
+	return modifierKeys.concat(modifierKeys.includes('Alt') ? [] : key).join('+');
+}
+
+// Returns the press ID for a key press with Command (see before-input-event), null
+// for others
+function getInputId(input)
+{
+	return input.type === 'keyDown' && input.meta ? getPressId(['Command'].concat(
+		input.control ? 'Control' : [], input.alt ? 'Alt' : [], input.shift ? 'Shift' : []),
+		input.key.toUpperCase()) : null;
+}
+
+// Returns the press ID for an accelerator
+function getAcceleratorId(accelerator)
+{
+	const parts = accelerator.split('+');
+	const key = parts.pop();
+
+	return getPressId(parts, key);
+}
+
+// Returns the Edit command (a key of editCommands) of an item in the Edit menu
+export function getEditCommand(menuKey, key)
+{
+	return menuKey === 'edit' && typeof key === 'string' &&
+		Object.hasOwn(editCommands, key) ? key : null;
+}
+
+// Returns a copy of the items without separators at the start, at the end or next
+// to each other. Throws an error for items that are not valid. A message can contain
+// an object more than once, which can be a cycle, so that objects and IDs that are
+// not unique are not valid. Quit is in the application menu on macOS
+function readItems(items, seen)
+{
+	if (!Array.isArray(items)) throw new Error('Not an array');
+
+	const result = [];
+	let separator = false;
+
+	for (const item of items)
+	{
+		if (item == null || typeof item !== 'object' || seen.has(item)) throw new Error('Invalid item');
+
+		seen.add(item);
+
+		if (item.separator === true)
+		{
+			separator = result.length > 0;
+			continue;
+		}
+
+		if (typeof item.id !== 'string' || typeof item.label !== 'string' || seen.has(item.id))
+		{
+			throw new Error('Invalid item');
+		}
+
+		seen.add(item.id);
+
+		if (item.key === 'exit') continue;
+
+		const copy = {id: item.id, label: item.label, enabled: item.enabled !== false};
+
+		if (typeof item.key === 'string') copy.key = item.key;
+
+		if (item.items != null)
+		{
+			copy.items = readItems(item.items, seen);
+		}
+		else
+		{
+			const accelerator = getAccelerator(item.shortcut);
+
+			if (accelerator != null && !reservedAccelerators.includes(accelerator))
+			{
+				copy.accelerator = accelerator;
+			}
+
+			// Items that are not checkable have no mark and no state
+			copy.checkable = item.toggle === true || item.checked === true;
+			copy.checked = item.checked === true;
+		}
+
+		if (separator)
+		{
+			result.push({separator: true});
+			separator = false;
+		}
+
+		result.push(copy);
+	}
+
+	return result;
+}
+
+// Returns a copy of the menus a window sent, or null if they are not valid, in
+// which case the window has the default menus
+export function readMenus(data)
+{
+	let menus = [];
+
+	try
+	{
+		menus = readItems(data.menus, new Set());
+	}
+	catch (e)
+	{
+		// Default menus
+	}
+
+	return menus.length > 0 && menus.every(menu => menu.items != null) ?
+		{menus: menus, blocked: data.blocked === true} : null;
+}
+
+// Describes everything that needs a new menu if it changes. The enabled and
+// checked states are left out, as these can be changed while the menu exists
+export function getStructure(menus)
+{
+	return JSON.stringify(menus, (key, value) =>
+		key === 'enabled' || key === 'checked' ? undefined : value);
+}
+
+// Does not collide with the ids of the items in the application menu
+function getMenuItemId(item)
+{
+	return 'editor:' + item.id;
+}
+
+// Returns the key of the menu in the menu bar that the children of an item are in
+function getMenuKey(item, menuKey)
+{
+	return menuKey ?? item.key ?? '';
+}
+
+export default class AppMenu
+{
+	// menu: Electron's Menu
+	// getFocused(): the page that has the keyboard, null if there is none
+	// runItem(owner, id, command): runs an item in the window
+	constructor({menu, getFocused, runItem, now = Date.now})
+	{
+		this.menu = menu;
+		this.getFocused = getFocused;
+		this.runItem = runItem;
+		this.now = now;
+		// {id, time} of the shortcuts that the page has not left to the menu bar yet
+		this.presses = [];
+		// {owner, command, time} of the Edit commands that the pages were asked to run
+		this.edits = [];
+		// owner (a webContents) -> {menus, structure, blocked, sheet}
+		this.owners = new Map();
+		// The window whose menus are shown, null for the default menus
+		this.current = null;
+		this.shownStructure = null;
+		// id -> {menuItem, item} of the items in the menu bar
+		this.shownItems = new Map();
+		this.getAppMenu = null;
+		this.defaultMenus = null;
+	}
+
+	// Shows the menu bar. getAppMenu returns the template of the application
+	// menu, called each time the menu bar is built as its items have a state.
+	// defaultMenus are the File and Edit menus of windows that sent no menus
+	start(getAppMenu, defaultMenus)
+	{
+		this.getAppMenu = getAppMenu;
+		this.defaultMenus = defaultMenus;
+		this.show();
+	}
+
+	// Only registered windows can have menus
+	register(owner)
+	{
+		this.owners.set(owner, {menus: null, structure: null, blocked: false, sheet: false});
+	}
+
+	unregister(owner)
+	{
+		this.owners.delete(owner);
+		this.edits = this.edits.filter(edit => edit.owner !== owner);
+		this.blur(owner);
+	}
+
+	// Shows the menus of the window that got the focus
+	focus(owner)
+	{
+		this.current = this.owners.has(owner) ? owner : null;
+		this.refresh();
+	}
+
+	// Shows the default menus if those of the window are shown
+	blur(owner)
+	{
+		if (this.current === owner)
+		{
+			this.focus(null);
+		}
+	}
+
+	// Takes the menus a window sent, null to return it to the default menus
+	update(owner, data)
+	{
+		const entry = this.owners.get(owner);
+
+		if (entry != null)
+		{
+			const read = readMenus(data);
+
+			entry.menus = read != null ? read.menus : null;
+			entry.blocked = read != null && read.blocked;
+			entry.structure = read != null ? getStructure(read.menus) : null;
+			this.ownerChanged(owner);
+		}
+	}
+
+	// A sheet (save panel, message box) blocks its window, but not the menu bar
+	setSheet(owner, sheet)
+	{
+		const entry = this.owners.get(owner);
+
+		if (entry != null)
+		{
+			entry.sheet = sheet;
+			this.ownerChanged(owner);
+		}
+	}
+
+	ownerChanged(owner)
+	{
+		if (this.current === owner)
+		{
+			this.refresh();
+		}
+	}
+
+	// Returns the window whose menus are shown if it has sent them
+	getEntry()
+	{
+		const entry = this.owners.get(this.current);
+
+		return entry != null && entry.menus != null ? entry : null;
+	}
+
+	// Updates the states of the items, or builds the menu bar if the items differ
+	refresh()
+	{
+		const entry = this.getEntry();
+
+		if ((entry != null ? entry.structure : null) !== this.shownStructure)
+		{
+			this.show();
+		}
+		else if (entry != null)
+		{
+			this.updateItems(entry.menus, entry, null);
+		}
+	}
+
+	show()
+	{
+		if (this.getAppMenu == null) return;
+
+		const entry = this.getEntry();
+		const menu = this.menu.buildFromTemplate([this.getAppMenu()].concat(
+			entry != null ? this.createTemplate(entry) : this.defaultMenus));
+
+		// Not for shortcuts, so that an item of an open menu is always a choice
+		menu.on('menu-will-show', () => this.presses = []);
+
+		this.menu.setApplicationMenu(menu);
+		this.shownStructure = entry != null ? entry.structure : null;
+		this.shownItems.clear();
+
+		if (entry != null)
+		{
+			this.addShownItems(entry.menus, menu);
+		}
+	}
+
+	addShownItems(items, menu)
+	{
+		const menuItems = new Map(menu.items.map(menuItem => [menuItem.id, menuItem]));
+
+		for (const item of items)
+		{
+			const menuItem = item.separator ? null : menuItems.get(getMenuItemId(item));
+
+			if (menuItem != null)
+			{
+				this.shownItems.set(item.id, {menuItem: menuItem, item: item});
+
+				if (item.items != null)
+				{
+					this.addShownItems(item.items, menuItem.submenu);
+				}
+			}
+		}
+	}
+
+	updateItems(items, entry, menuKey)
+	{
+		for (const item of items)
+		{
+			const shown = item.separator ? null : this.shownItems.get(item.id);
+
+			if (shown != null)
+			{
+				shown.item = item;
+				shown.menuItem.enabled = this.isItemEnabled(item, entry, menuKey);
+
+				if (item.checkable)
+				{
+					shown.menuItem.checked = item.checked;
+				}
+
+				if (item.items != null)
+				{
+					this.updateItems(item.items, entry, getMenuKey(item, menuKey));
+				}
+			}
+		}
+	}
+
+	// The menus in the menu bar always open. The Edit commands are always enabled
+	// as a disabled item would keep its shortcut from text fields
+	isItemEnabled(item, entry, menuKey)
+	{
+		return menuKey == null || getEditCommand(menuKey, item.key) != null ||
+			(item.enabled && (item.items != null || (!entry.blocked && !entry.sheet)));
+	}
+
+	createTemplate(entry)
+	{
+		const template = entry.menus.map(item =>
+		{
+			const result = this.createItem(item, entry, null);
+
+			if (item.key === 'file')
+			{
+				result.submenu.push({type: 'separator'}, {role: 'close'});
+			}
+			else if (item.key === 'edit')
+			{
+				this.addEditItems(result.submenu, item.items);
+			}
+
+			return result;
+		});
+
+		// Menus that the editor does not have
+		this.defaultMenus.forEach((menu, index) =>
+		{
+			if (!entry.menus.some(item => item.key === menu.id))
+			{
+				template.splice(index, 0, menu);
+			}
+		});
+
+		return template;
+	}
+
+	// Adds what text fields need and the editor does not have. Shortcuts of
+	// hidden items work on macOS
+	addEditItems(submenu, items)
+	{
+		const paste = items.findIndex(item => item.key === 'paste');
+		submenu.splice(paste >= 0 ? paste + 1 : submenu.length, 0, {role: 'pasteAndMatchStyle'});
+
+		for (const command of Object.keys(editCommands))
+		{
+			if (!items.some(item => item.key === command))
+			{
+				submenu.push({role: command, visible: false});
+			}
+		}
+	}
+
+	createItem(item, entry, menuKey)
+	{
+		if (item.separator) return {type: 'separator'};
+
+		const result = {
+			id: getMenuItemId(item),
+			// An & is a mnemonic for Electron
+			label: item.label.replace(/&/g, '&&'),
+			enabled: this.isItemEnabled(item, entry, menuKey)
+		};
+
+		if (item.items != null)
+		{
+			// Adds the search field of macOS
+			if (menuKey == null && item.key === 'help')
+			{
+				result.role = 'help';
+			}
+
+			result.submenu = item.items.map(child =>
+				this.createItem(child, entry, getMenuKey(item, menuKey)));
+
+			return result;
+		}
+
+		const command = getEditCommand(menuKey, item.key);
+		const accelerator = command != null ? editCommands[command].accelerator : item.accelerator;
+
+		if (accelerator != null)
+		{
+			result.accelerator = accelerator;
+		}
+
+		if (item.checkable)
+		{
+			result.type = 'checkbox';
+			result.checked = item.checked;
+		}
+
+		result.click = (menuItem, window, event) =>
+			this.click(item.id, command, accelerator, menuItem, event);
+
+		return result;
+	}
+
+	// Takes the key presses in a window
+	keyPressed(input)
+	{
+		const id = getInputId(input);
+
+		if (id != null)
+		{
+			this.removeOld();
+			this.presses.push({id: id, time: this.now()});
+		}
+	}
+
+	removeOld()
+	{
+		const isRecent = entry => this.now() - entry.time < maxPageDelay;
+
+		this.presses = this.presses.filter(isRecent);
+		this.edits = this.edits.filter(isRecent);
+	}
+
+	// Returns true if an item runs because of its shortcut. The page gets the key
+	// first and handles the shortcuts of the editor itself. The menu bar gets those
+	// that it leaves, eg. Command+D in a text field of a dialog, which must not
+	// duplicate the selected shapes.
+	// Electron's triggeredByAccelerator does not tell, as it is also set for items
+	// that are chosen with the keyboard, the search in Help, VoiceOver or other
+	// accessibility clients, and the modifiers in the event are those after the page
+	// has left the key, when Command can be up
+	isByShortcut(accelerator, event, owner)
+	{
+		if (accelerator == null || event == null || event.triggeredByAccelerator !== true)
+		{
+			return false;
+		}
+
+		this.removeOld();
+
+		// The page leaves its keys in their order
+		const id = getAcceleratorId(accelerator);
+		const index = this.presses.findIndex(press => press.id === id);
+
+		if (index >= 0)
+		{
+			this.presses.splice(0, index + 1);
+
+			return true;
+		}
+
+		// Without a page that has the key, the event is the one of the key. The
+		// developer tools do not report theirs
+		const focused = this.getFocused();
+
+		return focused == null ? event.metaKey === true : focused !== owner;
+	}
+
+	click(id, command, accelerator, menuItem, event)
+	{
+		const shown = this.shownItems.get(id);
+
+		// Electron has toggled the mark, the window sends the new state
+		if (shown != null && shown.item.checkable)
+		{
+			menuItem.checked = shown.item.checked;
+		}
+
+		const owner = this.current;
+		const entry = this.owners.get(owner);
+		const byShortcut = this.isByShortcut(accelerator, event, owner);
+
+		if (command != null)
+		{
+			// The page knows if the diagram or one of its text fields is used
+			if (entry != null && !byShortcut && this.getFocused() === owner)
+			{
+				this.removeOld();
+				this.edits.push({owner: owner, command: command, time: this.now()});
+				this.runItem(owner, id, command);
+			}
+			else
+			{
+				this.menu.sendActionToFirstResponder(editCommands[command].action);
+			}
+		}
+		else if (entry != null && !entry.sheet && !byShortcut)
+		{
+			this.runItem(owner, id, null);
+		}
+	}
+
+	// Runs an Edit command that was chosen in the menu bar in a text field, which
+	// the page has asked for. Only once per choice, as a script in the page must not
+	// be able to paste by itself
+	runEditCommand(owner, command)
+	{
+		this.removeOld();
+
+		// The page answers in the order of the choices, those before this one were
+		// for its diagram
+		const index = this.edits.findIndex(edit => edit.owner === owner && edit.command === command);
+
+		if (index >= 0)
+		{
+			this.edits = this.edits.filter((edit, i) => i > index || edit.owner !== owner);
+
+			if (this.getFocused() === owner)
+			{
+				this.menu.sendActionToFirstResponder(editCommands[command].action);
+			}
+		}
+	}
+}

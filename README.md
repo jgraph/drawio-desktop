@@ -52,6 +52,13 @@ How draw.io Desktop updates depends on how it was installed:
 
 Extras > Automatic Updates (draw.io > Check for Updates Automatically on macOS) turns the background checks off. Help > Check for Updates still works. For centrally managed installs, set the `DRAWIO_DISABLE_UPDATE=true` environment variable or pass `--disable-update` to turn off all update checks, or set `DRAWIO_NO_SILENT_UPDATE=true` or pass `--no-silent-update` so that draw.io asks before it downloads an update.
 
+Command line
+------------
+
+`drawio -x` exports diagram files and folders without opening a window, and `drawio --help` lists all options. For example, `drawio -x -f svg --optimize-svg -o diagram.svg diagram.drawio` writes an optimized SVG.
+
+`--optimize-svg` is the Optimize option of the SVG export: the file is smaller and looks the same in browsers, and it keeps the diagram that `-e` embeds. Apps that cannot show HTML labels, such as Office and Inkscape, show no text for them. It applies to SVG only: other formats ignore it, with one warning per run.
+
 Security
 --------
 
