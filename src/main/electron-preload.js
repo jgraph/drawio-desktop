@@ -3,12 +3,58 @@ const {
     ipcRenderer
 } = require("electron");
 
+// Company configuration (company-config.js and company-storage.js in the main
+// process): the main process writes it into the user's configuration and
+// libraries in localStorage, where App.js reads them, before any script of the
+// page runs. Answers editor windows only. The layers are passed on to the page
+// as electron.companyConfig, {defaults, enforced}, so it can show which values
+// are managed.
+let companyConfig = null;
+
+try
+{
+	const items = {configuration: '.configuration', record: '.configuration-company',
+		settings: '.drawio-config'};
+	const storage = window.localStorage;
+	const current = {};
+
+	for (const name of Object.keys(items))
+	{
+		current[name] = storage.getItem(items[name]);
+	}
+
+	const result = ipcRenderer.sendSync('companyConfiguration', current);
+
+	if (result != null)
+	{
+		for (const name of Object.keys(items))
+		{
+			if (result[name] === null)
+			{
+				storage.removeItem(items[name]);
+			}
+			else if (typeof result[name] === 'string')
+			{
+				storage.setItem(items[name], result[name]);
+			}
+		}
+
+		companyConfig = result.company;
+	}
+}
+catch (e)
+{
+	console.error('Failed to apply the company configuration:', e);
+}
+
 // One-shot migration: when the main process determines this is the first
 // launch with the new defaultAdaptiveColors behaviour, it passes the chosen
 // mode here via webPreferences.additionalArguments. We seed it into the
 // drawio Configuration JSON in localStorage (key '.configuration') so that
 // Editor.configure() picks it up during App.js boot. We never overwrite an
 // explicit value the user may have already set via Extras > Configuration.
+// It is the built-in default, so it runs after the company configuration
+// above: a company value for the key comes first.
 try
 {
 	const flagPrefix = '--initial-adaptive-colors=';
@@ -103,6 +149,7 @@ function request(msg, callback, error)
 contextBridge.exposeInMainWorld(
     'electron', {
         request: request,
+		companyConfig: companyConfig,
 		// Calls one of the callbacks with the answer of this export. The error
 		// is undefined if the export has no message for it.
 		exportDiagram: function(params, callback, error)

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import { promises as fsProm } from 'fs';
+import os from 'os';
 import path from 'path';
 import url from 'url';
 import {Menu as menu, shell, dialog, session, screen, webContents, ClipboardItem, 
@@ -21,9 +22,14 @@ import { readPdfXml } from './pdf-xml.js';
 import { buildHtmlExport } from './html-export.js';
 import { requestExport } from './export-request.js';
 import FileWatcher from './file-watcher.js';
-import { ConfigPathGrants } from './config-paths.js';
-import { isInsideFolders, appFolderError } from './folder-guard.js';
-import { getNativeForms } from './blessed-paths.js';
+import { ConfigPathGrants, collectConfigPaths } from './config-paths.js';
+import { loadCompanyConfig, getDesktopSetting, isEnforced, isUpdateDisabled,
+	getEditorLayer, getTrustedUrls, keepDesktopSettings } from './company-config.js';
+import { getCompanyReply } from './company-storage.js';
+import { isInsideFolders, appFolderError, getAppBaseDir } from './folder-guard.js';
+import { getNativeForms, onceForEachPath, moveToNewest, getNewestPaths } from './blessed-paths.js';
+import { createMissingArgPaths } from './missing-arg-paths.js';
+import { resolveArgPaths, getSecondInstanceFile } from './arg-paths.js';
 import { getUrlParams, getUrlParamsFiles } from './url-params.js';
 import AppMenu from './app-menu.js';
 import elecUpPkg from 'electron-updater';
@@ -32,7 +38,7 @@ import {PDFDocument, PDFHexString, PDFName} from '@cantoo/pdf-lib';
 import Store from 'electron-store';
 import ProgressBar from './progress-bar.js';
 import contextMenu from 'electron-context-menu';
-import {spawn, execFile} from 'child_process';
+import {spawn, execFile, execFileSync} from 'child_process';
 import {disableUpdate as disUpPkg} from './disableUpdate.js';
 
 // electron-store's when-exit hooks SIGTRAP. A V8 fatal error ends in a trap
@@ -51,6 +57,34 @@ catch (e)
 	console.error('Failed to initialize electron-store:', e);
 	store = null;
 }
+
+function getUserName()
+{
+	try
+	{
+		return os.userInfo().username;
+	}
+	catch (e)
+	{
+		return null;
+	}
+}
+
+// Values an administrator sets above the user's, defaults or enforced, from
+// files, policies and DRAWIO_CONFIG(_FILE). Read once, before anything that
+// depends on the settings. Problems go to the log, see company-config.js.
+// A start that cannot read every source keeps the desktop settings of the
+// last one that could [jgraph/drawio-desktop#2461] [jgraph/drawio-desktop#2607]
+const companyConfig = keepDesktopSettings(loadCompanyConfig({
+	platform: process.platform,
+	env: process.env,
+	username: (process.platform === 'darwin') ? getUserName() : null,
+	fs: fs,
+	execFileSync: execFileSync,
+	regExe: getSystem32Path('reg.exe'),
+	log: (msg) => log.error(msg)
+}), store);
+const companyEditorConfig = getEditorLayer(companyConfig);
 
 // One-shot migration: detect whether this is a fresh install or an update,
 // so we can seed the drawio Configuration's defaultAdaptiveColors accordingly.
@@ -90,7 +124,8 @@ function detectInitialAdaptiveColorsDefault()
 
 const disableUpdate = disUpPkg() ||
 						process.env.DRAWIO_DISABLE_UPDATE === 'true' ||
-						process.argv.indexOf('--disable-update') !== -1;
+						process.argv.indexOf('--disable-update') !== -1 ||
+						isUpdateDisabled(companyConfig);
 const updateMode = disableUpdate ? 'off' : getUpdateMode({
 	platform: process.platform,
 	env: process.env,
@@ -234,9 +269,12 @@ if (isWin)
 	process.env.NoDefaultCurrentDirectoryInExePath = '1';
 }
 
-let enableSpellCheck = store != null ? store.get('enableSpellCheck') : false;
-enableSpellCheck = enableSpellCheck != null ? enableSpellCheck : isMac;
-let enableStoreBkp = store != null ? (store.get('enableStoreBkp') != null ? store.get('enableStoreBkp') : true) : false;
+// Enforced company value, else the user's, else the company default, else
+// the built-in one. Without a store the user's is false, as before.
+let enableSpellCheck = getDesktopSetting(companyConfig, 'enableSpellCheck',
+	store != null ? store.get('enableSpellCheck') : false, isMac);
+let enableStoreBkp = getDesktopSetting(companyConfig, 'enableStoreBkp',
+	store != null ? store.get('enableStoreBkp') : false, true);
 let dialogOpen = false;
 // One-shot value used to seed the drawio Configuration's defaultAdaptiveColors
 // for users running this version for the first time. 'auto' for new installs,
@@ -246,9 +284,8 @@ const codeDir = path.join(__dirname, '/../../drawio/src/main/webapp');
 // Ends with a slash, so a sibling folder such as webapp-backup passes neither
 // validateSender nor the file:// request filter
 const codeUrl = url.pathToFileURL(codeDir + path.sep).href.replace(/\/.\:\//, str => str.toUpperCase()); // Fix for windows drive letter
-// Production app uses asar archive, so we need to go up two more level. It's extra cautious since asar is read-only anyway.
-const appBaseDir = path.join(__dirname, __dirname.endsWith(path.join('resources', 'app.asar', 'src', 'main')) ?
-								'/../../../../' : '/../../');
+// The folder that canonicalisePath refuses, the .app bundle on macOS
+const appBaseDir = getAppBaseDir(__dirname, process.platform);
 // Paths the user has authorised through trusted UI (file picker, file association,
 // command line). The renderer is not allowed to write to anything else, even via
 // IPC handlers that pass validateSender. Symlinks are resolved before insertion so
@@ -259,7 +296,14 @@ const appBaseDir = path.join(__dirname, __dirname.endsWith(path.join('resources'
 // only added to the menu after a successful open via trusted UI, so a path in
 // the persisted set is one we previously authorised.
 const BLESSED_PATHS_KEY = 'blessedPaths';
-const BLESSED_PATHS_MAX = 500;
+// Entries, at most two per file: blessPath also keeps the path as given where
+// it differs from the native realpath (a mapped drive, a link, another case),
+// since drafts and backups are named after it. So at least 500 files
+const BLESSED_PATHS_MAX = 1000;
+// A path that is used moves to the newest end once it is older than this many
+// entries, so more than 400 other files must be opened between two uses to
+// drop it, 800 where each takes one entry
+const BLESSED_PATHS_KEEP = 200;
 const blessedPaths = new Set();
 
 if (store != null)
@@ -285,15 +329,9 @@ function persistBlessedPaths()
 
 	try
 	{
-		let arr = Array.from(blessedPaths);
-
-		// Cap to keep the store bounded; newest insertions win.
-		if (arr.length > BLESSED_PATHS_MAX)
-		{
-			arr = arr.slice(arr.length - BLESSED_PATHS_MAX);
-		}
-
-		store.set(BLESSED_PATHS_KEY, arr);
+		// Cap to keep the store bounded. The paths blessed or used longest
+		// ago are dropped, see isBlessedPath
+		store.set(BLESSED_PATHS_KEY, getNewestPaths(blessedPaths, BLESSED_PATHS_MAX));
 	}
 	catch (e) {}
 }
@@ -331,6 +369,32 @@ function blessPath(p)
 	}
 	catch (e) {} // Defensive: blessPath must never throw into a caller's flow.
 }
+
+// True if realpath, the canonical path from canonicalisePath, is blessed. A
+// path that passes is in use and moves to the newest end, so a library
+// restored at every start or a diagram saved now and then is not dropped by
+// the cap, see moveToNewest. The path as given (resolved) moves with it if
+// blessPath kept it too, so the drafts and backups named after it stay allowed
+function isBlessedPath(realpath, resolved)
+{
+	if (!blessedPaths.has(realpath))
+	{
+		return false;
+	}
+
+	const movedAsGiven = resolved !== realpath && blessedPaths.has(resolved) &&
+		moveToNewest(blessedPaths, resolved, BLESSED_PATHS_KEEP);
+
+	if (moveToNewest(blessedPaths, realpath, BLESSED_PATHS_KEEP) || movedAsGiven)
+	{
+		persistBlessedPaths();
+	}
+
+	return true;
+}
+
+// Read only and for this session, see missing-arg-paths.js [jgraph/drawio#5867]
+const missingArgPaths = createMissingArgPaths();
 
 // Replaces the remembered paths that 31.5.2 and older blessed in the form of
 // Node's JS walker by their native realpath, so Open Recent and autosave work
@@ -374,6 +438,10 @@ function startBlessedPathsConversion()
 		if (done)
 		{
 			try { store.set(BLESSED_PATHS_NATIVE_KEY, true); } catch (e) {}
+
+			// Every path has been checked, so checks no longer convert their
+			// path on their own
+			blessedPathsConversion = null;
 		}
 	}).catch(() => {});
 }
@@ -382,6 +450,13 @@ function startBlessedPathsConversion()
 // that loaded it once the user has allowed them, see config-paths.js
 // [jgraph/drawio-desktop#1278]
 const configPathGrants = new ConfigPathGrants(fs, store, confirmConfigPaths);
+
+// The company configuration names its files itself, and no window may change it
+configPathGrants.trust(getTrustedUrls(collectConfigPaths(Object.assign({},
+	companyEditorConfig.defaults, companyEditorConfig.enforced)), companyConfig, store));
+
+// Editor windows, the only ones that get the company configuration
+const companyConfigWindows = new WeakSet();
 
 let blessedPathsConversion = startBlessedPathsConversion();
 
@@ -546,7 +621,10 @@ async function migrateLegacyLibrariesOnce(webContents)
 					}
 					catch (e) {} // Not encoded, use as-is
 
-					if (libPath && fs.existsSync(libPath))
+					// Company libraries, which the preload adds to the
+					// settings, stay read-only (ConfigPathGrants.trust)
+					if (libPath && fs.existsSync(libPath) &&
+						!configPathGrants.isTrustedFile(libPath))
 					{
 						blessPath(libPath);
 					}
@@ -560,7 +638,8 @@ async function migrateLegacyLibrariesOnce(webContents)
 }
 let appZoom = 1;
 // Disabled by default
-let isGoogleFontsEnabled = store != null ? (store.get('isGoogleFontsEnabled') != null? store.get('isGoogleFontsEnabled') : false) : false;
+let isGoogleFontsEnabled = getDesktopSetting(companyConfig, 'isGoogleFontsEnabled',
+	store != null ? store.get('isGoogleFontsEnabled') : false, false);
 
 // dev=1 makes bootstrap.js load the unminified editor sources, which the
 // packaged app.asar leaves out (see files in electron-builder-*.json), and
@@ -698,6 +777,7 @@ function createWindow (opt = {})
 	// this window may read them
 	const configOwner = mainWindow.webContents;
 	configPathGrants.register(configOwner);
+	companyConfigWindows.add(configOwner);
 
 	configOwner.on('destroyed', () =>
 	{
@@ -1704,7 +1784,9 @@ app.whenReady().then(() =>
 	}
     
     //Prevent multiple instances of the application (casuses issues with configuration)
-    const gotTheLock = app.requestSingleInstanceLock()
+    //The paths go to the first instance as absolute paths: its working directory is not ours
+	parsedArgs = resolveArgPaths(parsedArgs);
+    const gotTheLock = app.requestSingleInstanceLock({files: parsedArgs})
 
     if (!gotTheLock) 
     {
@@ -1712,7 +1794,7 @@ app.whenReady().then(() =>
     } 
     else 
     {
-    	app.on('second-instance', (event, commandLine, workingDirectory) => {
+    	app.on('second-instance', (event, commandLine, workingDirectory, additionalData) => {
 			// Creating a new window while a save/open dialog is open crashes the app
 			if (dialogOpen) return;
 
@@ -1733,8 +1815,10 @@ app.whenReady().then(() =>
 	    	    	//Must be a regular file: the trailing token of a dev-mode
 	    	    	//launch is the app directory ".", and reading a directory
 	    	    	//shows an EISDIR error dialog.
-	    	    	var potFile = commandLine.pop();
-	    	    	var potStat = statSafe(potFile);
+	    	    	//Absolute, from the other instance's working directory
+	    	    	//[jgraph/drawio-desktop#2623]
+	    	    	var potFile = getSecondInstanceFile(commandLine, workingDirectory, additionalData);
+	    	    	var potStat = (potFile != null) ? statSafe(potFile) : null;
 
 	    	    	if (potStat != null && potStat.isFile())
 	    	    	{
@@ -1776,7 +1860,8 @@ app.whenReady().then(() =>
 			{
 				// Directories cannot be opened as diagrams (reading one shows
 				// an EISDIR error dialog), so drop them here. Nonexistent
-				// paths are kept: they reach the renderer as before.
+				// paths are kept: they reach the renderer as before, which
+				// may read them to show their error, see missingArgPaths.
 				parsedArgs = parsedArgs.filter(a =>
 				{
 					if (typeof a !== 'string' || !a) return false;
@@ -1790,6 +1875,10 @@ app.whenReady().then(() =>
 					if (fs.existsSync(a))
 					{
 						blessPath(a);
+					}
+					else
+					{
+						missingArgPaths.add(a);
 					}
 				}
 			}
@@ -1830,6 +1919,8 @@ app.whenReady().then(() =>
 	{
 		if (e != null && !validateSender(e.senderFrame)) return null;
 
+		if (refuseManagedSetting(e, 'enableSpellCheck')) return null;
+
 		if (store != null)
 		{
 			enableSpellCheck = !enableSpellCheck;
@@ -1843,6 +1934,8 @@ app.whenReady().then(() =>
 	{
 		if (e != null && !validateSender(e.senderFrame)) return null;
 
+		if (refuseManagedSetting(e, 'enableStoreBkp')) return null;
+
 		if (store != null)
 		{
 			enableStoreBkp = !enableStoreBkp;
@@ -1855,6 +1948,8 @@ app.whenReady().then(() =>
 	function toggleGoogleFonts(e)
 	{
 		if (e != null && !validateSender(e.senderFrame)) return null;
+
+		if (refuseManagedSetting(e, 'isGoogleFontsEnabled')) return null;
 
 		if (store != null)
 		{
@@ -1943,6 +2038,7 @@ app.whenReady().then(() =>
 			label: 'Check for Updates Automatically',
 			type: 'checkbox',
 			checked: isAutoUpdateEnabled(),
+			enabled: !isEnforced(companyConfig, 'autoUpdate'),
 			click: (menuItem) => setAutoUpdateEnabled(menuItem.checked)
 		}, {
 			label: 'Set Update Check Interval...',
@@ -2009,6 +2105,8 @@ app.whenReady().then(() =>
 	ipcMain.on('toggleAutoUpdate', (e) =>
 	{
 		if (!validateSender(e.senderFrame)) return null;
+
+		if (refuseManagedSetting(e, 'autoUpdate')) return null;
 
 		setAutoUpdateEnabled(!isAutoUpdateEnabled());
 	});
@@ -2220,12 +2318,36 @@ const DEFAULT_UPDATE_CHECK_HOURS = 24;
 // The "Check for Updates Automatically" setting, Extras > Automatic Updates in the editor
 function isAutoUpdateEnabled()
 {
-	return store == null || store.get('dontCheckUpdates') !== true;
+	const dontCheck = (store != null) ? store.get('dontCheckUpdates') : null;
+
+	return getDesktopSetting(companyConfig, 'autoUpdate',
+		(typeof dontCheck === 'boolean') ? !dontCheck : null, true);
+}
+
+// Settings that the company configuration enforces are not changed, the menus
+// of older web apps still offer them
+function refuseManagedSetting(e, key)
+{
+	if (!isEnforced(companyConfig, key))
+	{
+		return false;
+	}
+
+	const win = (e != null) ? BrowserWindow.fromWebContents(e.sender) : null;
+	const options = {type: 'info', buttons: ['OK'],
+		message: 'This setting is managed by your organization and cannot be changed.'};
+	(win != null ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options)).catch(() => {});
+
+	return true;
 }
 
 function setAutoUpdateEnabled(enabled)
 {
-	if (store != null)
+	if (isEnforced(companyConfig, 'autoUpdate'))
+	{
+		enabled = isAutoUpdateEnabled();
+	}
+	else if (store != null)
 	{
 		store.set('dontCheckUpdates', !enabled);
 	}
@@ -2538,7 +2660,8 @@ autoUpdater.on('update-available', safeUpdaterListener('update-available', (info
 	dialog.showMessageBox(
 	{
 		type: 'question',
-		buttons: manual ? ['Ok', 'Cancel'] : ['Ok', 'Later', 'Don\'t Ask Again'],
+		buttons: manual ? ['Ok', 'Cancel'] : (isEnforced(companyConfig, 'autoUpdate') ?
+			['Ok', 'Later'] : ['Ok', 'Later', 'Don\'t Ask Again']),
 		defaultId: 0,
 		cancelId: 1,
 		title: 'Confirm draw.io Update',
@@ -3536,10 +3659,16 @@ function isDraftOrBkpOfBlessed(realpath)
 	return false;
 }
 
+// A remembered path is converted on its own once per session, see
+// onceForEachPath
+const convertBlessedPathOnce = onceForEachPath((p) => convertBlessedPaths([p]));
+
 // True if the conversion of the remembered paths (convertBlessedPaths), which
 // a check can come before, made realpath allowed. A remembered path is
 // converted on its own first, so that it does not wait behind a drive that
-// does not answer
+// does not answer, and only once, so that a drive that is connected later in
+// the session still gets its paths converted but the renderer cannot have a
+// path checked again and again
 async function isBlessedAfterConversion(resolved, realpath)
 {
 	if (blessedPathsConversion == null)
@@ -3549,7 +3678,7 @@ async function isBlessedAfterConversion(resolved, realpath)
 
 	if (resolved !== realpath && blessedPaths.has(resolved))
 	{
-		await convertBlessedPaths([resolved]);
+		await convertBlessedPathOnce(resolved);
 
 		if (blessedPaths.has(realpath))
 		{
@@ -3580,6 +3709,18 @@ function getFolderForms(folder)
 	catch (e) {} // Missing, or no realpath on this file system
 
 	return forms;
+}
+
+let companyConfigFiles = null;
+
+function getCompanyConfigFiles()
+{
+	if (companyConfigFiles == null)
+	{
+		companyConfigFiles = companyConfig.files.flatMap(getFolderForms);
+	}
+
+	return companyConfigFiles;
 }
 
 function getAppFolders()
@@ -3702,8 +3843,15 @@ async function assertWritablePath(p)
 		throw new Error('path not authorised');
 	}
 
+	// and to the files of the company configuration, wherever they are
+	if (isInsideFolders(realpath, getCompanyConfigFiles(), isWin) ||
+		isInsideFolders(resolved, getCompanyConfigFiles(), isWin))
+	{
+		throw new Error('path not authorised');
+	}
+
 	// The lexical name must never override an unauthorised symlink target.
-	if (blessedPaths.has(realpath))
+	if (isBlessedPath(realpath, resolved))
 	{
 		return;
 	}
@@ -3737,7 +3885,8 @@ async function assertReadablePath(webContents, p)
 
 	const {resolved, realpath} = await canonicalisePath(p);
 
-	if (blessedPaths.has(realpath) || isDraftOrBkpOfBlessed(realpath))
+	if (isBlessedPath(realpath, resolved) || isDraftOrBkpOfBlessed(realpath) ||
+		missingArgPaths.has(realpath))
 	{
 		return;
 	}
@@ -3756,7 +3905,7 @@ async function assertReadablePath(webContents, p)
 	{
 		try { await legacyLibrariesMigration; } catch (e) {}
 
-		if (blessedPaths.has(realpath))
+		if (isBlessedPath(realpath, resolved))
 		{
 			return;
 		}
@@ -4331,6 +4480,36 @@ function getLocalFonts()
 		});
 	});
 }
+
+// The preload of every window asks for this before the scripts of its page run,
+// see company-storage.js. Answers editor windows only, null if there is
+// nothing to write or show. Electron sends the reply at the first assignment of
+// returnValue, so it is set once, and always, or the window hangs.
+function getCompanyConfigurationReply(e, current)
+{
+	if (!validateSender(e.senderFrame) || !companyConfigWindows.has(e.sender))
+	{
+		return null;
+	}
+
+	return getCompanyReply(current, companyConfig, (msg) => log.error(msg));
+}
+
+ipcMain.on('companyConfiguration', (e, current) =>
+{
+	let reply = null;
+
+	try
+	{
+		reply = getCompanyConfigurationReply(e, current);
+	}
+	catch (err)
+	{
+		log.error('Company configuration: ' + err.message);
+	}
+
+	e.returnValue = reply;
+});
 
 // Every editor window sends this once its app has loaded. Reads wait for the
 // configuration read it starts, so that read happens before any file content

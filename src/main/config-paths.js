@@ -9,7 +9,9 @@
 // loaded and before any file content has been sent to it, and a path in it is
 // readable only after the user has allowed it in a dialog of the main process.
 // Never consulted for writes: the configuration widens what the renderer may
-// read, never what it may write.
+// read, never what it may write. Paths of the company configuration, which the
+// main process reads from files and policies of the administrator, are
+// readable for these windows without asking (trust).
 // No Electron imports, fs, the store and the dialog are injected, so it is unit
 // testable.
 import path from 'path';
@@ -22,14 +24,15 @@ const ALLOWED_PATHS_MAX = 500;
 // renderer read these files, so trusting what is already there widens nothing
 const ALLOWED_PATHS_MIGRATION_KEY = 'allowedConfigPathsMigrated';
 
-// Collects the config-declared URLs in the renderer. The keys to look at are
-// listed here, in the main process, and only the values of known path-carrying
-// fields are used. Returned values are still just candidates: the caller keeps
-// the ones that name a local file.
+// Collects the URLs that config declares. The keys to look at are listed here,
+// in the main process, and only the values of known path-carrying fields are
+// used. Returned values are still just candidates: the caller keeps the ones
+// that name a local file.
 //
 // Runs in the renderer via executeJavaScript (see collectConfigPathsScript), so
-// it must not reference anything outside its own body.
-export function collectConfigPaths()
+// it must not reference anything outside its own body. The main process runs
+// it on the company configuration.
+export function collectConfigPaths(config)
 {
 	try
 	{
@@ -50,8 +53,6 @@ export function collectConfigPaths()
 				addUrl(entry.fontUrl);
 			}
 		};
-
-		var config = (typeof Editor !== 'undefined') ? Editor.config : null;
 
 		if (config != null && typeof config === 'object')
 		{
@@ -155,7 +156,8 @@ export function collectConfigPaths()
 // Serialised so it can be handed to executeJavaScript, which takes source and
 // not a function. Built from the function above so it stays ordinary,
 // syntax-checked code instead of a string literal with escaped regexes.
-export const collectConfigPathsScript = '(' + String(collectConfigPaths) + ')()';
+export const collectConfigPathsScript = '(' + String(collectConfigPaths) +
+	')((typeof Editor !== \'undefined\') ? Editor.config : null)';
 
 // Returns the filesystem path for URLs that name a local file (file:// URLs,
 // drive, UNC and absolute paths), null otherwise. Mirrors Editor.getLocalFilePath
@@ -212,6 +214,12 @@ export class ConfigPathGrants
 		// Chains the decisions so two windows loading at once ask one at a
 		// time and the second sees what was decided for the first
 		this.decisions = Promise.resolve();
+		// URLs of the company configuration (company-config.js), which an
+		// administrator wrote and the renderer cannot change, so they are
+		// readable without asking. Their realpaths are looked up at the first
+		// use, as those of the user's configuration are.
+		this.trustedUrls = [];
+		this.trusted = null;
 
 		if (store != null)
 		{
@@ -244,6 +252,37 @@ export class ConfigPathGrants
 	unregister(owner)
 	{
 		this.owners.delete(owner);
+	}
+
+	trust(urls)
+	{
+		this.trustedUrls = Array.isArray(urls) ? urls.slice() : [];
+		this.trusted = null;
+	}
+
+	isTrusted(realpath)
+	{
+		if (this.trusted == null)
+		{
+			this.trusted = new Set();
+
+			for (const entry of this.getEntries(this.trustedUrls))
+			{
+				this.trusted.add(entry.path);
+				this.trusted.add(entry.realpath);
+			}
+		}
+
+		return this.trusted.has(realpath);
+	}
+
+	// Whether the file at p, as named or through a link, is one that the
+	// company configuration names
+	isTrustedFile(p)
+	{
+		const resolved = path.resolve(p);
+
+		return this.isTrusted(resolved) || this.isTrusted(this.getRealpath(resolved));
 	}
 
 	// Reads owner's configuration. Only the first call for an owner does
@@ -302,7 +341,7 @@ export class ConfigPathGrants
 	{
 		const state = this.owners.get(owner);
 
-		return state != null && (await state.readable).has(realpath);
+		return state != null && (this.isTrusted(realpath) || (await state.readable).has(realpath));
 	}
 
 	// Configured local paths with the realpath that reads are checked against,
@@ -368,7 +407,10 @@ export class ConfigPathGrants
 		{
 			for (const entry of entries)
 			{
-				this.allowed.add(entry.realpath);
+				if (!this.isTrusted(entry.realpath))
+				{
+					this.allowed.add(entry.realpath);
+				}
 			}
 
 			this.persist();
@@ -376,7 +418,7 @@ export class ConfigPathGrants
 		}
 
 		const unknown = entries.filter((entry) => !this.allowed.has(entry.realpath) &&
-			!this.denied.has(entry.realpath));
+			!this.denied.has(entry.realpath) && !this.isTrusted(entry.realpath));
 
 		// A window closed while its turn came up has no one to ask
 		if (unknown.length > 0 && this.owners.has(owner))
@@ -396,7 +438,7 @@ export class ConfigPathGrants
 
 		for (const entry of entries)
 		{
-			if (this.allowed.has(entry.realpath))
+			if (this.allowed.has(entry.realpath) || this.isTrusted(entry.realpath))
 			{
 				readable.add(entry.path);
 				readable.add(entry.realpath);

@@ -6,7 +6,7 @@ import os from 'os';
 import path from 'path';
 import { pathToFileURL } from 'url';
 import vm from 'vm';
-import { collectConfigPathsScript, getLocalFilePath, ConfigPathGrants } from '../main/config-paths.js';
+import { collectConfigPaths, collectConfigPathsScript, getLocalFilePath, ConfigPathGrants } from '../main/config-paths.js';
 
 // Stands in for an editor window that runs collectConfigPathsScript. Its only
 // global is Editor, so the script also fails here if it reaches outside its own body.
@@ -121,6 +121,13 @@ describe('collectConfigPaths', () =>
 	{
 		assert.deepEqual(await collect(undefined), []);
 		assert.deepEqual(await collect(null), []);
+	});
+
+	test('collects the paths of a configuration it is given', () =>
+	{
+		assert.deepEqual(collectConfigPaths({templateFile: '/t/templates.xml',
+			defaultCustomLibraries: ['S/l/s.xml']}), ['/t/templates.xml', '/l/s.xml']);
+		assert.deepEqual(collectConfigPaths(null), []);
 	});
 });
 
@@ -347,5 +354,34 @@ describe('ConfigPathGrants', () =>
 		const win = await load(configGrants, libraries(library));
 		// canonicalisePath in electron.js checks reads with fs.promises.realpath
 		assert.equal(await configGrants.isReadable(win, await fs.promises.realpath(library)), true);
+	});
+
+	test('makes the files of the company configuration readable without asking', async (t) =>
+	{
+		const [library, template, other] = files(t, 'library.xml', 'templates.xml', 'other.xml');
+		const store = migratedStore();
+		const configGrants = grants(store);
+		configGrants.trust(collectConfigPaths({templateFile: template,
+			defaultCustomLibraries: ['S' + encodeURIComponent(pathToFileURL(library).href)]}));
+		// The company values are in the configuration of the window, with one of the user
+		const win = await load(configGrants, Object.assign({templateFile: template}, libraries(library, other)));
+		assert.deepEqual(configGrants.asked, [[other]]);
+		assert.equal(await configGrants.isReadable(win, library), true);
+		assert.equal(await configGrants.isReadable(win, template), true);
+		assert.equal(await configGrants.isReadable(win, other), true);
+		assert.deepEqual(store.values.allowedConfigPaths, [other]);
+	});
+
+	test('gives company files to editor windows only and does not adopt them', async (t) =>
+	{
+		const [library] = files(t, 'library.xml');
+		const store = memoryStore();
+		const configGrants = grants(store);
+		configGrants.trust([library]);
+		const win = await load(configGrants, libraries(library));
+		assert.equal(await configGrants.isReadable(win, library), true);
+		assert.equal(await configGrants.isReadable(editorWindow(libraries(library)), library), false);
+		assert.deepEqual(configGrants.asked, []);
+		assert.deepEqual(store.values.allowedConfigPaths, []);
 	});
 });

@@ -7,9 +7,12 @@ import path from 'path';
 import vm from 'vm';
 import { pathToFileURL } from 'url';
 import { writeBackupFile } from '../main/backup-file.js';
-import { ConfigPathGrants } from '../main/config-paths.js';
+import { ConfigPathGrants, collectConfigPaths } from '../main/config-paths.js';
 import { isInsideFolders, appFolderError } from '../main/folder-guard.js';
-import { getNativeForms } from '../main/blessed-paths.js';
+import { getNativeForms, onceForEachPath, moveToNewest } from '../main/blessed-paths.js';
+import { createMissingArgPaths } from '../main/missing-arg-paths.js';
+import { loadCompanyConfig, getEditorLayer, getTrustedUrls } from '../main/company-config.js';
+import { getCompanyReply } from '../main/company-storage.js';
 
 const original = '<mxfile><diagram name="ATTACKER-CONTROLLED-BACKUP-MARKER"/></mxfile>';
 const edited = '<mxfile><diagram name="USER-EDIT"/></mxfile>';
@@ -45,11 +48,12 @@ function fixture(t)
 	const files = Object.create(fs.promises);
 	const context = vm.createContext({
 		fs, fsProm: files, path, Buffer, TextDecoder, writeBackupFile,
-		isInsideFolders, appFolderError, getNativeForms, blessedPathsConversion: null, store: null,
+		isInsideFolders, appFolderError, getNativeForms, onceForEachPath, moveToNewest, createMissingArgPaths, blessedPathsConversion: null, store: null,
 		app: {getPath: () => userData}, appBaseDir: appDir + path.sep,
 		blessedPaths: new Set(), configPathGrants: new ConfigPathGrants(fs, null, async () => true),
-		persistBlessedPaths: () => {},
-		legacyLibrariesMigration: null, enableStoreBkp: true, isWin: false, __DEV__: false
+		persistBlessedPaths: () => {}, BLESSED_PATHS_KEEP: 200,
+		legacyLibrariesMigration: null, enableStoreBkp: true, isWin: false, __DEV__: false,
+		companyConfig: {defaults: {}, enforced: {}, files: []}
 	});
 	vm.runInContext(helpers, context, {filename: 'electron-file-helpers.js'});
 	context.blessPath(diagram);
@@ -334,6 +338,47 @@ describe('GUI save authorisation', () =>
 		await f.context.assertReadablePath(null, picked);
 	});
 
+	// A remembered file deleted since fails at every start, so the start-up
+	// conversion never finished and every check of a remembered path converted
+	// it on its own again, which a renderer could repeat as often as it liked
+	test('a check converts a remembered path on its own once per session', async (t) =>
+	{
+		const f = fixture(t);
+		const picked = path.join(mapDrive(f), 'poc.drawio');
+		blessLikeOldVersions(f, picked);
+		f.context.blessedPathsConversion = Promise.resolve();
+		const walker = f.context.fs.realpath;
+		let offline = true;
+		let walked = 0;
+		f.context.fs.realpath = (p, options, callback) =>
+		{
+			walked++;
+			callback = (typeof options === 'function') ? options : callback;
+
+			if (offline)
+			{
+				callback(Object.assign(new Error('UNKNOWN: unknown error, lstat \'' + p + '\''), {code: 'UNKNOWN'}));
+			}
+			else
+			{
+				walker(p, callback);
+			}
+		};
+
+		for (let i = 0; i < 3; i++)
+		{
+			await assert.rejects(f.context.assertReadablePath(null, picked), /path not authorised/);
+			await assert.rejects(f.context.assertWritablePath(picked), /path not authorised/);
+		}
+
+		assert.equal(walked, 1);
+		// Back at the next start, not at the next check
+		offline = false;
+		await assert.rejects(f.context.assertReadablePath(null, picked), /path not authorised/);
+		assert.equal(walked, 1);
+		assert.deepEqual(Array.from(f.context.blessedPaths), [picked]);
+	});
+
 	test('does not convert a remembered path that is a link to another file now', async (t) =>
 	{
 		const f = fixture(t);
@@ -417,6 +462,73 @@ describe('GUI save authorisation', () =>
 		assert.equal(replied, true);
 	});
 
+	test('a missing command-line path can be read for its error but never written', async (t) =>
+	{
+		const f = fixture(t);
+		const typo = path.join(f.directory, 'x');
+		// A top-level const of the script, which is not a property of the context
+		vm.runInContext('missingArgPaths', f.context).add(typo);
+		await f.context.assertReadablePath(null, typo);
+		await assert.rejects(f.context.assertReadablePath(null, path.join(f.directory, 'y')), /path not authorised/);
+		await assert.rejects(f.context.assertWritablePath(typo), /path not authorised/);
+		await assert.rejects(f.context.assertWritablePath(path.join(f.directory, '.$x.bkp')), /path not authorised/);
+		assert.deepEqual(Array.from(f.context.blessedPaths), [f.diagram]);
+		assert.equal(fs.existsSync(typo), false);
+	});
+
+	// A library opened once and restored at every start was dropped from the
+	// stored paths once 500 other files had been opened, and then refused
+	test('a remembered path that is read or written moves to the newest end', async (t) =>
+	{
+		const f = fixture(t);
+		const others = [];
+
+		for (let i = 0; i < 250; i++)
+		{
+			others.push(path.join(f.directory, 'f' + i + '.drawio'));
+			f.context.blessPath(others[i]);
+		}
+
+		const newest = () => Array.from(f.context.blessedPaths).at(-1);
+		await f.context.assertReadablePath(null, f.diagram);
+		assert.equal(newest(), f.diagram);
+		assert.equal(f.context.blessedPaths.size, 251);
+
+		// Among the newest 200, so it stays where it is
+		await f.context.assertReadablePath(null, others[100]);
+		assert.equal(newest(), f.diagram);
+
+		await f.context.assertWritablePath(others[0]);
+		assert.equal(newest(), others[0]);
+
+		// A path that is refused is not added
+		await assert.rejects(f.context.assertReadablePath(null, f.target), /path not authorised/);
+		assert.equal(f.context.blessedPaths.has(f.target), false);
+		assert.equal(f.context.blessedPaths.size, 251);
+	});
+
+	// Backups and drafts are named after the path as given, so it must stay
+	// remembered as long as the file it names
+	test('the path as given moves to the newest end with its realpath', async (t) =>
+	{
+		const f = fixture(t);
+		const alias = path.join(f.directory, 'alias.drawio');
+		if (!symlink(t, f.diagram, alias)) return;
+		f.context.blessedPaths.clear();
+		f.context.blessPath(alias);
+		assert.deepEqual(Array.from(f.context.blessedPaths), [alias, f.diagram]);
+
+		for (let i = 0; i < 250; i++)
+		{
+			f.context.blessPath(path.join(f.directory, 'f' + i + '.drawio'));
+		}
+
+		await f.context.assertReadablePath(null, alias);
+		assert.deepEqual(Array.from(f.context.blessedPaths).slice(-2), [alias, f.diagram]);
+		await f.context.saveFile({path: alias, encoding: 'utf8'}, edited, fs.statSync(alias), false);
+		assert.equal(fs.readFileSync(path.join(f.directory, '.$alias.drawio.bkp'), 'utf8'), original);
+	});
+
 	test('retains the app and userData write exclusions even for blessed paths', async (t) =>
 	{
 		const f = fixture(t);
@@ -428,6 +540,112 @@ describe('GUI save authorisation', () =>
 			await assert.rejects(f.context.writeFile(protectedFile, edited, 'utf8'), message);
 			assert.equal(fs.readFileSync(protectedFile, 'utf8'), original);
 		}
+	});
+
+	// Opened as a file or named by the renderer, the company configuration must
+	// not be changed from a window, also through a link to it
+	// [jgraph/drawio-desktop#2461]
+	test('refuses writes to the files of the company configuration even when blessed', async (t) =>
+	{
+		const f = fixture(t);
+		const companyFile = path.join(f.directory, 'company-config.json');
+		const link = path.join(f.directory, 'link.json');
+		fs.writeFileSync(companyFile, '{}');
+		fs.symlinkSync(companyFile, link);
+		f.context.companyConfig = {defaults: {}, enforced: {}, files: [companyFile]};
+		for (const file of [companyFile, link])
+		{
+			f.context.blessPath(file);
+			await assert.rejects(f.context.writeFile(file, edited, 'utf8'), /path not authorised/);
+		}
+		assert.equal(fs.readFileSync(companyFile, 'utf8'), '{}');
+		const other = path.join(f.directory, 'other.drawio');
+		f.context.blessPath(other);
+		await f.context.writeFile(other, edited, 'utf8');
+		assert.equal(fs.readFileSync(other, 'utf8'), edited);
+	});
+
+	// DRAWIO_CONFIG_FILE or a policy ConfigFile of %USERPROFILE% that names a
+	// folder is no configuration file, and saving in that folder still works
+	test('saves in a folder that a company configuration path names by mistake', async (t) =>
+	{
+		const f = fixture(t);
+		const sub = path.join(f.directory, 'sub');
+		fs.mkdirSync(sub);
+		const nested = path.join(sub, 'nested.drawio');
+		fs.writeFileSync(nested, original);
+		const logged = [];
+		f.context.companyConfig = loadCompanyConfig({platform: 'linux',
+			env: {DRAWIO_CONFIG_FILE: f.directory}, fs, log: (msg) => logged.push(msg)});
+		assert.ok(logged.some((msg) => msg.includes('is not a file')), JSON.stringify(logged));
+		for (const file of [f.diagram, nested])
+		{
+			f.context.blessPath(file);
+			await f.context.saveFile({path: file, encoding: 'utf8'}, edited, fs.statSync(file), false);
+			assert.equal(fs.readFileSync(file, 'utf8'), edited);
+		}
+		const newFile = path.join(f.directory, 'new.drawio');
+		f.context.blessPath(newFile);
+		await f.context.writeFile(newFile, edited, 'utf8');
+		assert.equal(fs.readFileSync(newFile, 'utf8'), edited);
+	});
+
+	// Named by the admin or the user but not there yet, it may not be created
+	test('refuses to create a missing company configuration file', async (t) =>
+	{
+		const f = fixture(t);
+		const missing = path.join(f.directory, 'company-config.json');
+		f.context.companyConfig = loadCompanyConfig({platform: 'linux',
+			env: {DRAWIO_CONFIG_FILE: missing}, fs, log: () => {}});
+		f.context.blessPath(missing);
+		await assert.rejects(f.context.writeFile(missing, edited, 'utf8'), /path not authorised/);
+		assert.equal(fs.existsSync(missing), false);
+	});
+
+	// The one-time migration of libraries opened before blessPath existed
+	// blessed every local library in the settings, also those the company step
+	// of the preload had put there, so a window could overwrite a company
+	// library on a share the user can write [jgraph/drawio-desktop#2461]
+	test('keeps company libraries read-only through the legacy library migration', async (t) =>
+	{
+		const f = fixture(t);
+		const mine = path.join(f.directory, 'mine.xml');
+		const shared = path.join(f.root, 'share');
+		fs.mkdirSync(shared);
+		const companyLib = path.join(shared, 'company.xml');
+		const link = path.join(f.directory, 'company-link.xml');
+		const library = '<mxlibrary>[]</mxlibrary>';
+		fs.writeFileSync(mine, library);
+		fs.writeFileSync(companyLib, library);
+		if (!symlink(t, companyLib, link)) return;
+		const id = (file) => 'S' + encodeURIComponent(file);
+		const companyConfig = loadCompanyConfig({platform: 'linux', env: {DRAWIO_CONFIG:
+			JSON.stringify({defaults: {defaultCustomLibraries: [id(companyLib)]}})}, fs, log: () => {}});
+		const stored = new Map();
+		const store = {get: (key) => stored.get(key), set: (key, value) => stored.set(key, value),
+			delete: (key) => stored.delete(key)};
+		Object.assign(f.context, {companyConfig, store, getEditorLayer, getTrustedUrls,
+			collectConfigPaths, companyEditorConfig: getEditorLayer(companyConfig),
+			BLESSED_LIBRARIES_MIGRATION_KEY: 'blessedLibrariesLegacyMigrated'});
+		vm.runInContext(section('configPathGrants.trust(', '// Editor windows') + '\n' +
+			section('async function migrateLegacyLibrariesOnce', 'let appZoom'), f.context);
+
+		// The preload of the first window after the upgrade
+		const reply = getCompanyReply({configuration: null, record: null,
+			settings: JSON.stringify({customLibraries: [id(mine), id(link)]})}, companyConfig, () => {});
+		assert.deepEqual(JSON.parse(reply.settings).customLibraries, [id(mine), id(link), id(companyLib)]);
+		await f.context.migrateLegacyLibrariesOnce({executeJavaScript: async () => reply.settings});
+		assert.equal(stored.get('blessedLibrariesLegacyMigrated'), true);
+
+		await f.context.writeFile(mine, edited, 'utf8');
+		assert.equal(fs.readFileSync(mine, 'utf8'), edited);
+		for (const file of [companyLib, link])
+		{
+			await assert.rejects(f.context.writeFile(file, edited, 'utf8'), /path not authorised/);
+		}
+		assert.equal(fs.readFileSync(companyLib, 'utf8'), library);
+		const win = await editorWindow(f, {});
+		await f.context.assertReadablePath(win, companyLib);
 	});
 
 	// A zip or portable copy unpacked into a folder that also holds the
