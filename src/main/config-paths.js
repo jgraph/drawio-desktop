@@ -24,6 +24,40 @@ const ALLOWED_PATHS_MAX = 500;
 // renderer read these files, so trusting what is already there widens nothing
 const ALLOWED_PATHS_MIGRATION_KEY = 'allowedConfigPathsMigrated';
 
+// Realpath lookups of configured and company files that run at once. Each one
+// holds a thread of libuv's pool, which has 4, for the network timeout of a
+// share that does not answer, and every other fs call of the main process
+// (canonicalisePath's for each read and save) waits for a free thread
+const REALPATH_LOOKUPS_MAX = 2;
+
+// Runs at most max of the tasks given at once, in the order they came
+function createLimiter(max)
+{
+	const queue = [];
+	let running = 0;
+
+	function next()
+	{
+		if (running < max && queue.length > 0)
+		{
+			const item = queue.shift();
+			running++;
+
+			Promise.resolve().then(item.task).then(item.resolve, item.reject).finally(() =>
+			{
+				running--;
+				next();
+			});
+		}
+	};
+
+	return (task) => new Promise((resolve, reject) =>
+	{
+		queue.push({task: task, resolve: resolve, reject: reject});
+		next();
+	});
+};
+
 // Collects the URLs that config declares. The keys to look at are listed here,
 // in the main process, and only the values of known path-carrying fields are
 // used. Returned values are still just candidates: the caller keeps the ones
@@ -217,9 +251,11 @@ export class ConfigPathGrants
 		// URLs of the company configuration (company-config.js), which an
 		// administrator wrote and the renderer cannot change, so they are
 		// readable without asking. Their realpaths are looked up at the first
-		// use, as those of the user's configuration are.
+		// use, as those of the user's configuration are. A promise of the set.
 		this.trustedUrls = [];
 		this.trusted = null;
+		// Queue of the realpath lookups, see REALPATH_LOOKUPS_MAX
+		this.lookups = createLimiter(REALPATH_LOOKUPS_MAX);
 
 		if (store != null)
 		{
@@ -260,29 +296,41 @@ export class ConfigPathGrants
 		this.trusted = null;
 	}
 
-	isTrusted(realpath)
+	// The paths and realpaths of the company configuration's files, looked up
+	// once. Never rejects.
+	getTrusted()
 	{
 		if (this.trusted == null)
 		{
-			this.trusted = new Set();
-
-			for (const entry of this.getEntries(this.trustedUrls))
+			this.trusted = this.getEntries(this.trustedUrls).then((entries) =>
 			{
-				this.trusted.add(entry.path);
-				this.trusted.add(entry.realpath);
-			}
+				const trusted = new Set();
+
+				for (const entry of entries)
+				{
+					trusted.add(entry.path);
+					trusted.add(entry.realpath);
+				}
+
+				return trusted;
+			});
 		}
 
-		return this.trusted.has(realpath);
+		return this.trusted;
+	}
+
+	async isTrusted(realpath)
+	{
+		return (await this.getTrusted()).has(realpath);
 	}
 
 	// Whether the file at p, as named or through a link, is one that the
 	// company configuration names
-	isTrustedFile(p)
+	async isTrustedFile(p)
 	{
 		const resolved = path.resolve(p);
 
-		return this.isTrusted(resolved) || this.isTrusted(this.getRealpath(resolved));
+		return await this.isTrusted(resolved) || await this.isTrusted(await this.getRealpath(resolved));
 	}
 
 	// Reads owner's configuration. Only the first call for an owner does
@@ -300,17 +348,23 @@ export class ConfigPathGrants
 		}
 
 		state.started = true;
-		let entries = [];
+		let urls = null;
 
 		try
 		{
-			entries = this.getEntries(await owner.executeJavaScript(collectConfigPathsScript));
+			urls = await owner.executeJavaScript(collectConfigPathsScript);
 		}
 		catch (e) {} // Renderer gone or not loaded, nothing configured is readable
 
+		// Read now: the realpaths below can take the network timeout of a
+		// share that does not answer, and reads of opened files need not wait.
+		// The decision takes its place in the chain now too, so windows are
+		// decided in the order their configurations were read, the first one
+		// on the first launch being the one adopted without asking.
 		state.resolveCollected();
+		const entries = this.getEntries(urls);
 
-		const decision = this.decisions.then(() => this.decide(owner, entries));
+		const decision = this.decisions.then(async () => this.decide(owner, await entries));
 		this.decisions = decision.catch(() => {});
 		let readable = new Set();
 
@@ -341,37 +395,41 @@ export class ConfigPathGrants
 	{
 		const state = this.owners.get(owner);
 
-		return state != null && (this.isTrusted(realpath) || (await state.readable).has(realpath));
+		return state != null && (await this.isTrusted(realpath) || (await state.readable).has(realpath));
 	}
 
 	// Configured local paths with the realpath that reads are checked against,
-	// one entry per realpath
-	getEntries(urls)
+	// one entry per realpath, the first URL's path where several share one.
+	// Never rejects.
+	async getEntries(urls)
 	{
-		const entries = new Map();
-
 		if (!Array.isArray(urls))
 		{
 			return [];
 		}
 
+		const paths = [];
+
 		for (const url of urls)
 		{
 			const local = getLocalFilePath(url);
 
-			if (local == null || local.includes('\0'))
+			if (local != null && !local.includes('\0'))
 			{
-				continue;
-			}
-
-			const resolved = path.resolve(local);
-			const realpath = this.getRealpath(resolved);
-
-			if (!entries.has(realpath))
-			{
-				entries.set(realpath, {path: resolved, realpath: realpath});
+				paths.push(path.resolve(local));
 			}
 		}
+
+		const realpaths = await Promise.all(paths.map((resolved) => this.getRealpath(resolved)));
+		const entries = new Map();
+
+		paths.forEach((resolved, i) =>
+		{
+			if (!entries.has(realpaths[i]))
+			{
+				entries.set(realpaths[i], {path: resolved, realpath: realpaths[i]});
+			}
+		});
 
 		return Array.from(entries.values());
 	}
@@ -379,17 +437,20 @@ export class ConfigPathGrants
 	// Must be the native realpath that canonicalisePath in electron.js checks
 	// against, see blessPath there [jgraph/drawio-desktop#2559]. A configured
 	// file that does not exist yet gets its directory's realpath, as there.
-	getRealpath(resolved)
+	// Asynchronous like canonicalisePath: on Windows the synchronous call held
+	// the main process, and every window, for the network timeout of a share
+	// that does not answer.
+	async getRealpath(resolved)
 	{
 		try
 		{
-			return this.fs.realpathSync.native(resolved);
+			return await this.realpath(resolved);
 		}
 		catch (e)
 		{
 			try
 			{
-				return path.join(this.fs.realpathSync.native(path.dirname(resolved)),
+				return path.join(await this.realpath(path.dirname(resolved)),
 					path.basename(resolved));
 			}
 			catch (e2)
@@ -399,15 +460,24 @@ export class ConfigPathGrants
 		}
 	}
 
+	// The native realpath of p, queued with the other lookups of configured
+	// and company files, see REALPATH_LOOKUPS_MAX. Rejects as
+	// fs.promises.realpath does.
+	realpath(p)
+	{
+		return this.lookups(() => this.fs.promises.realpath(p));
+	}
+
 	async decide(owner, entries)
 	{
 		const readable = new Set();
+		const trusted = await this.getTrusted();
 
 		if (this.store != null && !this.store.get(ALLOWED_PATHS_MIGRATION_KEY))
 		{
 			for (const entry of entries)
 			{
-				if (!this.isTrusted(entry.realpath))
+				if (!trusted.has(entry.realpath))
 				{
 					this.allowed.add(entry.realpath);
 				}
@@ -418,7 +488,7 @@ export class ConfigPathGrants
 		}
 
 		const unknown = entries.filter((entry) => !this.allowed.has(entry.realpath) &&
-			!this.denied.has(entry.realpath) && !this.isTrusted(entry.realpath));
+			!this.denied.has(entry.realpath) && !trusted.has(entry.realpath));
 
 		// A window closed while its turn came up has no one to ask
 		if (unknown.length > 0 && this.owners.has(owner))
@@ -438,7 +508,7 @@ export class ConfigPathGrants
 
 		for (const entry of entries)
 		{
-			if (this.allowed.has(entry.realpath) || this.isTrusted(entry.realpath))
+			if (this.allowed.has(entry.realpath) || trusted.has(entry.realpath))
 			{
 				readable.add(entry.path);
 				readable.add(entry.realpath);

@@ -345,15 +345,63 @@ describe('ConfigPathGrants', () =>
 		fs.mkdirSync(share);
 		fs.writeFileSync(path.join(share, 'library.xml'), '<mxlibrary>[]</mxlibrary>');
 		fs.symlinkSync(share, drive, 'junction');
-		// Node's JS walker keeps a mapped drive as given, see mapDrive in backup-file.test.js
+		// Node's JS walker keeps a mapped drive as given, see mapDrive in
+		// backup-file.test.js. fs.realpathSync and fs.realpath are the walker,
+		// their native forms and fs.promises.realpath are not.
 		const walker = (p, options) => path.resolve(p).startsWith(drive + path.sep) ?
 			path.resolve(p) : fs.realpathSync(p, options);
 		walker.native = fs.realpathSync.native;
+		const walkerAsync = (p, options, callback) =>
+		{
+			callback = (typeof options === 'function') ? options : callback;
+			let result = null;
+			let error = null;
+			try { result = walker(p); } catch (e) { error = e; }
+			process.nextTick(() => callback(error, result));
+		};
+		walkerAsync.native = fs.realpath.native;
 		const configGrants = grants(migratedStore(), true,
-			Object.assign(Object.create(fs), {realpathSync: walker}));
+			Object.assign(Object.create(fs), {realpathSync: walker, realpath: walkerAsync}));
 		const win = await load(configGrants, libraries(library));
 		// canonicalisePath in electron.js checks reads with fs.promises.realpath
 		assert.equal(await configGrants.isReadable(win, await fs.promises.realpath(library)), true);
+	});
+
+	// On the first launch the configuration of the first window is adopted
+	// without asking. A later window, whose configuration any script of the
+	// first window's diagrams can have written, must not take its place when
+	// the first window's files take long to look up.
+	test('decides windows in the order their configurations were read', async (t) =>
+	{
+		const [first, second] = files(t, 'first.xml', 'second.xml');
+		let answer;
+		const share = new Promise((resolve) => answer = resolve);
+		let looked;
+		const secondLooked = new Promise((resolve) => looked = resolve);
+		const promises = Object.assign(Object.create(fs.promises), {realpath: async (p, ...args) =>
+		{
+			if (path.resolve(p) === first) await share;
+			const result = await fs.promises.realpath(p, ...args);
+			if (path.resolve(p) === second) looked();
+			return result;
+		}});
+		const store = memoryStore();
+		const configGrants = grants(store, false, Object.create(fs, {promises: {value: promises}}));
+		const one = editorWindow(libraries(first));
+		const two = editorWindow(libraries(second));
+		configGrants.register(one);
+		configGrants.register(two);
+		const collecting = configGrants.collect(one);
+		await configGrants.waitForCollection(one);
+		const collectingTwo = configGrants.collect(two);
+		await secondLooked;
+		await new Promise((resolve) => setImmediate(resolve));
+		answer();
+		await Promise.all([collecting, collectingTwo]);
+		assert.deepEqual(configGrants.asked, [[second]]);
+		assert.equal(await configGrants.isReadable(one, first), true);
+		assert.equal(await configGrants.isReadable(two, second), false);
+		assert.deepEqual(store.values.allowedConfigPaths, [first]);
 	});
 
 	test('makes the files of the company configuration readable without asking', async (t) =>
@@ -383,5 +431,95 @@ describe('ConfigPathGrants', () =>
 		assert.equal(await configGrants.isReadable(editorWindow(libraries(library)), library), false);
 		assert.deepEqual(configGrants.asked, []);
 		assert.deepEqual(store.values.allowedConfigPaths, []);
+	});
+
+	// A company library on a Windows share that does not answer: its realpath
+	// takes the network timeout. Looked up synchronously, it held the main
+	// process, and every window, at the first check
+	test('looks up realpaths asynchronously, so a share that does not answer holds nothing else', async (t) =>
+	{
+		const [shared, local] = files(t, 'shared.xml', 'local.xml');
+		let answer;
+		const share = new Promise((resolve) => answer = resolve);
+		const synchronous = [];
+		const realpathSync = (p, ...args) =>
+		{
+			synchronous.push(p);
+			return fs.realpathSync(p, ...args);
+		};
+		realpathSync.native = (p, ...args) =>
+		{
+			synchronous.push(p);
+			return fs.realpathSync.native(p, ...args);
+		};
+		const promises = Object.assign(Object.create(fs.promises), {realpath: async (p, ...args) =>
+		{
+			if (path.resolve(p) === shared) await share;
+			return fs.promises.realpath(p, ...args);
+		}});
+		const configGrants = grants(migratedStore([local]), true,
+			Object.create(fs, {realpathSync: {value: realpathSync}, promises: {value: promises}}));
+		configGrants.trust([shared]);
+		const win = editorWindow(libraries(local));
+		configGrants.register(win);
+		const collecting = configGrants.collect(win);
+		// The configuration has been read, so replies to the window go on
+		await configGrants.waitForCollection(win);
+		answer();
+		assert.equal(await configGrants.isReadable(win, local), true);
+		assert.equal(await configGrants.isReadable(win, shared), true);
+		assert.equal(await configGrants.isTrustedFile(shared), true);
+		assert.equal(await configGrants.isTrustedFile(local), false);
+		await collecting;
+		assert.deepEqual(synchronous, []);
+		assert.deepEqual(configGrants.asked, []);
+	});
+
+	// Each lookup on a share that does not answer holds one of the 4 threads
+	// of libuv's pool, which every other fs call of the main process needs
+	test('looks up no more than two realpaths at once', async (t) =>
+	{
+		const shared = files(t, 'a.xml', 'b.xml', 'c.xml', 'd.xml');
+		const [local] = files(t, 'local.xml');
+		const missing = path.join(path.dirname(local), 'missing', 'library.xml');
+		let answer;
+		const share = new Promise((resolve) => answer = resolve);
+		let running = 0;
+		let most = 0;
+		const promises = Object.assign(Object.create(fs.promises), {realpath: async (p, ...args) =>
+		{
+			most = Math.max(most, ++running);
+
+			try
+			{
+				if (shared.includes(path.resolve(p))) await share;
+				return await fs.promises.realpath(p, ...args);
+			}
+			finally
+			{
+				running--;
+			}
+		}});
+		const configGrants = grants(migratedStore([local, missing]), true,
+			Object.create(fs, {promises: {value: promises}}));
+		configGrants.trust(shared);
+		const win = editorWindow(libraries(missing, local));
+		configGrants.register(win);
+		const collecting = configGrants.collect(win);
+		const companyFile = configGrants.realpath(shared[0]);
+		await configGrants.waitForCollection(win);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(running, 2);
+		answer();
+		assert.equal(await companyFile, shared[0]);
+		await collecting;
+		for (const file of shared)
+		{
+			assert.equal(await configGrants.isReadable(win, file), true);
+		}
+		assert.equal(await configGrants.isReadable(win, local), true);
+		assert.equal(await configGrants.isReadable(win, missing), true);
+		assert.equal(most, 2);
+		assert.deepEqual(configGrants.asked, []);
 	});
 });

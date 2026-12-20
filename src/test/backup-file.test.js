@@ -50,7 +50,8 @@ function fixture(t)
 		fs, fsProm: files, path, Buffer, TextDecoder, writeBackupFile,
 		isInsideFolders, appFolderError, getNativeForms, onceForEachPath, moveToNewest, createMissingArgPaths, blessedPathsConversion: null, store: null,
 		app: {getPath: () => userData}, appBaseDir: appDir + path.sep,
-		blessedPaths: new Set(), configPathGrants: new ConfigPathGrants(fs, null, async () => true),
+		blessedPaths: new Set(),
+		configPathGrants: new ConfigPathGrants(Object.create(fs, {promises: {value: files}}), null, async () => true),
 		persistBlessedPaths: () => {}, BLESSED_PATHS_KEEP: 200,
 		legacyLibrariesMigration: null, enableStoreBkp: true, isWin: false, __DEV__: false,
 		companyConfig: {defaults: {}, enforced: {}, files: []}
@@ -88,6 +89,15 @@ function symlink(t, target, linkPath, type = 'file')
 		}
 		throw e;
 	}
+}
+
+// A company configuration of the host's platform, whose path rules the fixture
+// paths in os.tmpdir() follow (C:\ on Windows), without the host's registry
+// policy or managed preferences
+function loadHostCompanyConfig(env, log)
+{
+	return loadCompanyConfig({platform: (process.platform === 'win32') ? 'win32' : 'linux',
+		env, fs, log, execFileSync: () => { throw Object.assign(new Error('no policy'), {status: 1}); }});
 }
 
 // Windows maps a network drive (Z: to \\server\share) in the path root, which
@@ -575,8 +585,8 @@ describe('GUI save authorisation', () =>
 		const nested = path.join(sub, 'nested.drawio');
 		fs.writeFileSync(nested, original);
 		const logged = [];
-		f.context.companyConfig = loadCompanyConfig({platform: 'linux',
-			env: {DRAWIO_CONFIG_FILE: f.directory}, fs, log: (msg) => logged.push(msg)});
+		f.context.companyConfig = loadHostCompanyConfig({DRAWIO_CONFIG_FILE: f.directory},
+			(msg) => logged.push(msg));
 		assert.ok(logged.some((msg) => msg.includes('is not a file')), JSON.stringify(logged));
 		for (const file of [f.diagram, nested])
 		{
@@ -595,11 +605,55 @@ describe('GUI save authorisation', () =>
 	{
 		const f = fixture(t);
 		const missing = path.join(f.directory, 'company-config.json');
-		f.context.companyConfig = loadCompanyConfig({platform: 'linux',
-			env: {DRAWIO_CONFIG_FILE: missing}, fs, log: () => {}});
+		f.context.companyConfig = loadHostCompanyConfig({DRAWIO_CONFIG_FILE: missing}, () => {});
 		f.context.blessPath(missing);
 		await assert.rejects(f.context.writeFile(missing, edited, 'utf8'), /path not authorised/);
 		assert.equal(fs.existsSync(missing), false);
+	});
+
+	// A ConfigFile on a Windows share that does not answer: its realpath takes
+	// the network timeout. Looked up synchronously, it held the main process,
+	// and every window, at the first save
+	test('looks up the company files asynchronously, so a share that does not answer holds nothing else', async (t) =>
+	{
+		const f = fixture(t);
+		const companyFile = path.join(f.root, 'share', 'company-config.json');
+		fs.mkdirSync(path.dirname(companyFile));
+		fs.writeFileSync(companyFile, '{}');
+		f.context.companyConfig = {defaults: {}, enforced: {}, files: [companyFile]};
+		let answer;
+		const share = new Promise((resolve) => answer = resolve);
+		f.files.realpath = async (p, ...args) =>
+		{
+			if (path.resolve(p) === companyFile) await share;
+			return fs.promises.realpath(p, ...args);
+		};
+		const synchronous = [];
+		const realpathSync = (p, ...args) =>
+		{
+			synchronous.push(p);
+			return fs.realpathSync(p, ...args);
+		};
+		realpathSync.native = (p, ...args) =>
+		{
+			synchronous.push(p);
+			return fs.realpathSync.native(p, ...args);
+		};
+		f.context.fs = Object.assign(Object.create(fs), {realpathSync});
+		let saved = false;
+		const saving = f.save().then(() => saved = true);
+		// A read is answered while the save waits for the share
+		await f.context.assertReadablePath(null, f.diagram);
+		assert.equal(saved, false);
+		assert.equal(fs.readFileSync(f.diagram, 'utf8'), original);
+		answer();
+		await saving;
+		assert.equal(fs.readFileSync(f.diagram, 'utf8'), edited);
+		// The program and userData folders are local, and stay synchronous
+		assert.deepEqual(synchronous.filter((p) => p.startsWith(path.dirname(companyFile))), []);
+		f.context.blessPath(companyFile);
+		await assert.rejects(f.context.writeFile(companyFile, edited, 'utf8'), /path not authorised/);
+		assert.equal(fs.readFileSync(companyFile, 'utf8'), '{}');
 	});
 
 	// The one-time migration of libraries opened before blessPath existed
@@ -674,6 +728,30 @@ describe('GUI save authorisation', () =>
 		f.context.blessPath(sibling);
 		await f.context.saveFile({path: sibling, encoding: 'utf8'}, edited, fs.statSync(sibling), false);
 		assert.equal(fs.readFileSync(sibling, 'utf8'), edited);
+	});
+
+	// A file in the .app named on the command line was remembered, though every
+	// use of it is refused, and took the place of a path in use
+	test('does not remember paths in the program folder', async (t) =>
+	{
+		const f = fixture(t);
+		const inApp = path.join(f.appDir, 'Contents', 'Info.plist');
+		fs.mkdirSync(path.dirname(inApp));
+		fs.writeFileSync(inApp, original);
+		const before = Array.from(f.context.blessedPaths);
+		for (const file of [inApp, path.join(f.appDir, 'new.drawio'), f.appDir])
+		{
+			f.context.blessPath(file);
+		}
+		assert.deepEqual(Array.from(f.context.blessedPaths), before);
+		const sibling = path.join(f.root, 'app2.drawio');
+		f.context.blessPath(sibling);
+		assert.ok(f.context.blessedPaths.has(sibling));
+		const link = path.join(f.root, 'link');
+		if (!symlink(t, f.appDir, link, 'junction')) return;
+		const remembered = Array.from(f.context.blessedPaths);
+		f.context.blessPath(path.join(link, 'Contents', 'Info.plist'));
+		assert.deepEqual(Array.from(f.context.blessedPaths), remembered);
 	});
 
 	// Windows started from a shortcut or a command line in other capitals names

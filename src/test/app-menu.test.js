@@ -3,6 +3,9 @@
 // [jgraph/drawio-desktop#2551]
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import AppMenu, { getAccelerator, getEditCommand, readMenus, getStructure } from '../main/app-menu.js';
 
 // Mimics the parts of Electron's Menu that are used: items are created from the
@@ -22,14 +25,15 @@ function fakeMenuApi()
 			item.submenu = build(options.submenu);
 		}
 
-		item.click = (event) =>
+		// Electron gives the focused window
+		item.click = (event, window = null) =>
 		{
 			if (item.type === 'checkbox')
 			{
 				item.checked = !item.checked;
 			}
 
-			options.click(item, null, event);
+			options.click(item, window, event);
 		};
 
 		return item;
@@ -55,6 +59,9 @@ const defaultMenus = [
 	{id: 'edit', label: 'Edit', submenu: [{role: 'undo'}, {role: 'copy'}]}
 ];
 
+const windowMenu = {label: 'Window', role: 'window', submenu: [{label: 'Minimize', click() {}},
+	{role: 'zoom'}]};
+
 function item(key, options)
 {
 	return Object.assign({id: key, key: key, label: key, enabled: true}, options);
@@ -66,7 +73,7 @@ function menus(options = {})
 		item('file', {label: 'File', items: [
 			item('new', {shortcut: '⌘+N'}),
 			{separator: true},
-			item('close'),
+			item('close', {label: 'Fermer', shortcut: '⌘+W'}),
 			{separator: true},
 			item('exit')]}),
 		item('edit', {label: 'Edit', items: ['undo', 'redo', 'cut', 'copy', 'paste',
@@ -75,7 +82,9 @@ function menus(options = {})
 				enabled: options[key] !== false}))}),
 		item('view', {label: 'View', items: [
 			item('grid', {toggle: true, checked: options.grid !== false}),
-			item('units', {items: [item('points', {checked: true}), item('inches')]})]}),
+			item('units', {items: [item('points', {checked: true}), item('inches')]}),
+			{separator: true},
+			item('fullscreen', {label: 'Plein écran', toggle: true, checked: false})]}),
 		item('help', {label: 'Help', items: [item('about', {label: 'v1'})]})
 	]};
 }
@@ -94,7 +103,8 @@ function setup()
 	});
 
 	let builds = 0;
-	appMenu.start(() => ({label: 'draw.io ' + (++builds), submenu: [{role: 'quit'}]}), defaultMenus);
+	appMenu.start((settings) => ({label: 'draw.io ' + (++builds),
+		submenu: [settings, {role: 'quit'}].filter(entry => entry != null)}), defaultMenus, windowMenu);
 
 	return {menu, runs, state, appMenu};
 }
@@ -120,6 +130,34 @@ function find(menu, ...path)
 function show(menu)
 {
 	return menu.shown[menu.shown.length - 1];
+}
+
+// The menus with Extras, whose Configuration is Settings in the application menu
+function withExtras(options = {})
+{
+	const result = menus(options);
+
+	result.menus.splice(3, 0, item('extras', {label: 'Extras', items: [item('editDiagram'),
+		{separator: true}, item('configuration', {label: 'Configuration...',
+			enabled: options.configuration !== false})]}));
+
+	return result;
+}
+
+// withExtras with the Settings of the theme in Extras
+function withThemeSettings(options = {})
+{
+	const result = withExtras(options);
+
+	result.menus[3].items.unshift(item('simpleSettings', {label: 'Settings...',
+		enabled: options.settings !== false}), {separator: true});
+
+	return result;
+}
+
+function findSettings(menu)
+{
+	return menu.items[0].submenu.items.find(entry => entry.label === 'Settings…') ?? null;
 }
 
 describe('getAccelerator', () =>
@@ -209,6 +247,24 @@ describe('readMenus', () =>
 			['a', '-', 'b']);
 	});
 
+	test('takes the Settings of the theme out of its menu', () =>
+	{
+		const read = readMenus({menus: [item('extras', {items: [item('simpleSettings',
+			{label: 'Settings...', enabled: false}), {separator: true}, item('configuration'),
+			item('more', {items: [item('simpleSettings', {id: 'more/simpleSettings'})]})]}),
+			item('simpleSettings', {id: 'menu', items: [item('a')]})]});
+
+		assert.deepEqual(read.menus[0].items.map(entry => entry.separator ? '-' : entry.id),
+			['configuration', 'more']);
+		assert.deepEqual(read.menus[0].items[1].items, []);
+		assert.deepEqual(read.settings, {id: 'simpleSettings', key: 'simpleSettings',
+			label: 'Settings...', enabled: false, checkable: false, checked: false});
+		assert.equal(read.menus[1].id, 'menu');
+
+		assert.equal(readMenus({menus: [item('extras', {items: [item('configuration')]})]}).settings,
+			null);
+	});
+
 	test('keeps roles and other options of Electron out', () =>
 	{
 		const read = readMenus({menus: [item('file', {role: 'quit', items: [item('a',
@@ -247,7 +303,8 @@ describe('AppMenu', () =>
 		const {menu, appMenu} = setup();
 		const owner = {};
 
-		assert.deepEqual(show(menu).items.map(entry => entry.label), ['draw.io 1', 'File', 'Edit']);
+		assert.deepEqual(show(menu).items.map(entry => entry.label),
+			['draw.io 1', 'File', 'Edit', 'Window']);
 
 		appMenu.register(owner);
 		appMenu.focus(owner);
@@ -255,10 +312,11 @@ describe('AppMenu', () =>
 
 		appMenu.update(owner, menus());
 		assert.deepEqual(show(menu).items.map(entry => entry.label),
-			['draw.io 2', 'File', 'Edit', 'View', 'Help']);
+			['draw.io 2', 'File', 'Edit', 'View', 'Window', 'Help']);
 
 		appMenu.update(owner, null);
-		assert.deepEqual(show(menu).items.map(entry => entry.label), ['draw.io 3', 'File', 'Edit']);
+		assert.deepEqual(show(menu).items.map(entry => entry.label),
+			['draw.io 3', 'File', 'Edit', 'Window']);
 	});
 
 	test('takes menus before it starts', () =>
@@ -287,7 +345,7 @@ describe('AppMenu', () =>
 		assert.equal(menu.shown.length, 1);
 	});
 
-	test('adds what macOS has in File, Edit and Help', () =>
+	test('adds what macOS has in File, Edit, View, Window and Help', () =>
 	{
 		const {menu, appMenu} = setup();
 		const owner = {};
@@ -299,11 +357,65 @@ describe('AppMenu', () =>
 		const names = (...path) => find(show(menu), ...path).submenu.items.map(
 			entry => entry.role || entry.label || '-');
 
-		assert.deepEqual(names('File'), ['new', '-', 'close', '-', 'close']);
+		assert.deepEqual(names('File'), ['new', '-', 'close']);
 		assert.deepEqual(names('Edit'), ['undo', 'redo', 'cut', 'copy', 'paste',
 			'pasteAndMatchStyle', 'delete', 'duplicate', 'selectAll']);
+		assert.deepEqual(names('View'), ['grid', 'units', '-', 'Plein écran']);
+		assert.deepEqual(names('Window'), ['Minimize', 'zoom']);
 		assert.equal(find(show(menu), 'Help').role, 'help');
 		assert.equal(find(show(menu), 'View').role, undefined);
+		assert.equal(find(show(menu), 'Window').role, 'window');
+	});
+
+	test('has the native Close and Full Screen in place of the editor\'s', () =>
+	{
+		const {menu, appMenu, runs} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, menus());
+
+		// Command+W of the role, the label of the editor
+		const close = find(show(menu), 'File', 'close');
+		assert.equal(close.label, 'Fermer');
+		assert.equal(close.accelerator, undefined);
+		assert.equal(close.id, undefined);
+
+		// Not the role, as macOS 26 would add an item of its own next to it
+		const fullScreen = find(show(menu), 'View', 'Plein écran');
+		assert.equal(fullScreen.role, undefined);
+		assert.equal(fullScreen.id, undefined);
+		assert.equal(fullScreen.type, undefined);
+		assert.equal(fullScreen.accelerator, 'Control+Command+F');
+
+		// Full Screen of the window, also when the page has a dialog
+		const window = {full: false, isFullScreen() { return this.full; },
+			setFullScreen(full) { this.full = full; }};
+		fullScreen.click({}, window);
+		assert.equal(window.full, true);
+		fullScreen.click({}, window);
+		assert.equal(window.full, false);
+		fullScreen.click({});
+
+		// Their states are not the editor's, the window asks to save
+		const count = menu.shown.length;
+		const blocked = menus({blocked: true});
+		blocked.menus[0].items[2].enabled = false;
+		blocked.menus[2].items[3].checked = true;
+		appMenu.update(owner, blocked);
+		assert.equal(menu.shown.length, count);
+		assert.equal(find(show(menu), 'File', 'close').enabled, true);
+		assert.equal(find(show(menu), 'View', 'Plein écran').enabled, true);
+		assert.equal(find(show(menu), 'View', 'Plein écran').checked, undefined);
+		assert.deepEqual(runs, []);
+
+		// Added if the editor has no Close
+		appMenu.update(owner, {menus: [item('file', {label: 'File', items: [item('new'),
+			item('closeAll', {label: 'Close', items: [item('close')]})]})]});
+		assert.deepEqual(find(show(menu), 'File').submenu.items.map(entry => entry.role ||
+			entry.label || '-'), ['new', 'Close', '-', 'close']);
+		assert.equal(find(show(menu), 'File', 'Close', 'close').role, undefined);
 	});
 
 	test('keeps the shortcuts of Edit commands and menus that the editor hides', () =>
@@ -315,19 +427,23 @@ describe('AppMenu', () =>
 		appMenu.focus(owner);
 		appMenu.update(owner, {menus: [item('edit', {label: 'Edit', items: [item('undo')]})]});
 
-		assert.deepEqual(show(menu).items.map(entry => entry.label), ['draw.io 2', 'File', 'Edit']);
+		assert.deepEqual(show(menu).items.map(entry => entry.label),
+			['draw.io 2', 'File', 'Edit', 'Window']);
 		assert.deepEqual(find(show(menu), 'Edit').submenu.items.map(entry =>
 			[entry.label || entry.role, entry.visible]), [['undo', true], ['pasteAndMatchStyle', true],
 			['redo', false], ['cut', false], ['copy', false], ['paste', false], ['selectAll', false]]);
 
 		appMenu.update(owner, {menus: [item('view', {label: 'View', items: [item('grid')]})]});
 		assert.deepEqual(show(menu).items.map(entry => entry.label),
-			['draw.io 3', 'File', 'Edit', 'View']);
+			['draw.io 3', 'File', 'Edit', 'View', 'Window']);
 
 		appMenu.update(owner, {menus: [item('file', {label: 'Datei', items: []}),
 			item('view', {label: 'View', items: [item('grid')]})]});
 		assert.deepEqual(show(menu).items.map(entry => entry.label),
-			['draw.io 4', 'Datei', 'Edit', 'View']);
+			['draw.io 4', 'Datei', 'Edit', 'View', 'Window']);
+		assert.deepEqual(find(show(menu), 'Datei').submenu.items.map(entry => entry.role), ['close']);
+		assert.deepEqual(find(show(menu), 'View').submenu.items.map(entry => entry.role ||
+			entry.label || '-'), ['grid', '-', 'Full Screen']);
 
 		// The default menus are not changed by the menus of a window
 		appMenu.update(owner, null);
@@ -343,13 +459,17 @@ describe('AppMenu', () =>
 		appMenu.register(owner);
 		appMenu.focus(owner);
 		appMenu.update(owner, {menus: [item('file', {label: 'File', items: [item('a', {shortcut: '⌘+N'}),
-			item('b', {shortcut: '⌘+W'}), item('c', {shortcut: '⌘+⌥+H'}), item('d', {shortcut: '⌘+⇧+Z'})]}),
+			item('b', {shortcut: '⌘+W'}), item('c', {shortcut: '⌘+⌥+H'}), item('d', {shortcut: '⌘+⇧+Z'}),
+			item('e', {shortcut: '⌃+⌘+F'}), item('f', {shortcut: '⌘+,'})]}),
 			item('edit', {label: 'Edit', items: [item('copy'), item('redo', {shortcut: '⌘+Y'})]})]});
 
 		assert.equal(find(show(menu), 'File', 'a').accelerator, 'Command+N');
 		assert.equal(find(show(menu), 'File', 'b').accelerator, undefined);
 		assert.equal(find(show(menu), 'File', 'c').accelerator, undefined);
 		assert.equal(find(show(menu), 'File', 'd').accelerator, undefined);
+		assert.equal(find(show(menu), 'File', 'e').accelerator, undefined);
+		assert.equal(find(show(menu), 'File', 'f').accelerator, undefined);
+		assert.equal(findSettings(show(menu)).accelerator, 'Command+,');
 		assert.equal(find(show(menu), 'Edit', 'copy').accelerator, 'Command+C');
 		assert.equal(find(show(menu), 'Edit', 'redo').accelerator, 'Command+Shift+Z');
 	});
@@ -777,7 +897,7 @@ describe('AppMenu', () =>
 		appMenu.update(b, menus());
 		appMenu.focus(a);
 		appMenu.blur(a);
-		assert.deepEqual(show(menu).items.map(entry => entry.label).slice(1), ['File', 'Edit']);
+		assert.deepEqual(show(menu).items.map(entry => entry.label).slice(1), ['File', 'Edit', 'Window']);
 
 		// Another window has the focus already
 		appMenu.focus(b);
@@ -827,5 +947,142 @@ describe('AppMenu', () =>
 
 		find(open, 'File', 'new').click({});
 		assert.deepEqual(runs, []);
+	});
+
+	test('opens the configuration of the focused window from Settings in the application menu', () =>
+	{
+		const {menu, appMenu, runs} = setup();
+		const a = {};
+		const b = {};
+
+		// The default menus of a window without its own
+		assert.equal(findSettings(show(menu)).enabled, false);
+		assert.equal(findSettings(show(menu)).accelerator, 'Command+,');
+		findSettings(show(menu)).click(mouse);
+		assert.deepEqual(runs, []);
+
+		appMenu.register(a);
+		appMenu.register(b);
+		appMenu.update(a, withExtras());
+		appMenu.update(b, menus());
+		appMenu.focus(a);
+		assert.equal(findSettings(show(menu)).enabled, true);
+
+		findSettings(show(menu)).click(mouse);
+		findSettings(show(menu)).click(other);
+		assert.deepEqual(runs, [[a, 'configuration', null], [a, 'configuration', null]]);
+
+		// A window without the configuration
+		runs.length = 0;
+		appMenu.focus(b);
+		assert.equal(findSettings(show(menu)).enabled, false);
+		findSettings(show(menu)).click(mouse);
+		assert.deepEqual(runs, []);
+	});
+
+	test('disables Settings while the configuration or a dialog or sheet is not available', () =>
+	{
+		const {menu, appMenu, runs} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, withExtras());
+		const count = menu.shown.length;
+
+		appMenu.update(owner, withExtras({blocked: true}));
+		assert.equal(findSettings(show(menu)).enabled, false);
+		findSettings(show(menu)).click(mouse);
+
+		appMenu.update(owner, withExtras({configuration: false}));
+		assert.equal(findSettings(show(menu)).enabled, false);
+		findSettings(show(menu)).click(mouse);
+
+		appMenu.update(owner, withExtras());
+		appMenu.setSheet(owner, true);
+		assert.equal(findSettings(show(menu)).enabled, false);
+		findSettings(show(menu)).click(mouse);
+		assert.deepEqual(runs, []);
+
+		appMenu.setSheet(owner, false);
+		assert.equal(findSettings(show(menu)).enabled, true);
+		assert.equal(menu.shown.length, count);
+	});
+
+	test('opens Settings with Command+, which the page leaves to the menu bar', () =>
+	{
+		const {menu, appMenu, runs, state} = setup();
+		const owner = {};
+		const comma = () =>
+		{
+			appMenu.keyPressed(press(',', {code: 'Comma'}));
+			findSettings(show(menu)).click(other);
+		};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, withExtras());
+
+		comma();
+		assert.deepEqual(runs, [[owner, 'configuration', null]]);
+
+		// The press is taken, the next choice is another one
+		findSettings(show(menu)).click(other);
+		assert.equal(runs.length, 2);
+
+		// Developer tools, whose keys are not reported
+		runs.length = 0;
+		state.focused = {};
+		findSettings(show(menu)).click(other);
+
+		// Minimized, no page has the keyboard
+		state.focused = null;
+		findSettings(show(menu)).click(Object.assign({metaKey: true}, other));
+		assert.deepEqual(runs, []);
+	});
+
+	test('opens the Settings of the theme before the configuration, not in its menu', () =>
+	{
+		const {menu, appMenu, runs} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, withThemeSettings());
+
+		assert.deepEqual(find(show(menu), 'Extras').submenu.items.map(entry => entry.label || '-'),
+			['editDiagram', '-', 'Configuration...']);
+		assert.equal(findSettings(show(menu)).enabled, true);
+		findSettings(show(menu)).click(mouse);
+		assert.deepEqual(runs, [[owner, 'simpleSettings', null]]);
+
+		// Its state, not that of the configuration
+		runs.length = 0;
+		const count = menu.shown.length;
+		appMenu.update(owner, withThemeSettings({settings: false}));
+		assert.equal(menu.shown.length, count);
+		assert.equal(findSettings(show(menu)).enabled, false);
+		findSettings(show(menu)).click(mouse);
+		assert.deepEqual(runs, []);
+
+		// Without it, the configuration again
+		appMenu.update(owner, withExtras());
+		assert.equal(findSettings(show(menu)).enabled, true);
+		findSettings(show(menu)).click(mouse);
+		assert.deepEqual(runs, [[owner, 'configuration', null]]);
+
+		appMenu.update(owner, null);
+		assert.equal(findSettings(show(menu)).enabled, false);
+	});
+});
+
+describe('electron.js', () =>
+{
+	const source = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)),
+		'..', 'main', 'electron.js'), 'utf8');
+
+	test('puts Settings into the application menu', () =>
+	{
+		assert.match(source, /appMenu\.start\(\(settings\) => \(\{\s+label: app\.name,\s+submenu: \[[\s\S]*?\n\t+settings,\n[\s\S]*?\{ role: 'quit' \}/);
 	});
 });

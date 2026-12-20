@@ -6,14 +6,14 @@
 //
 // Sources, lowest first, the highest that names a key decides its value and
 // whether it is enforced:
-//  1. DRAWIO_CONFIG_FILE, the path of a JSON file
+//  1. DRAWIO_CONFIG_FILE, the absolute path of a JSON file
 //  2. DRAWIO_CONFIG, the JSON itself
 //  3. company-config.json in /etc/draw.io (Linux) or /Library/Application
 //     Support/draw.io (macOS), used only if root owns it and every folder above
 //     it and no one else may write them
 //  4. Policy for the user: HKCU\SOFTWARE\Policies\JGraph\draw.io (Windows), or
 //     the managed preferences of com.jgraph.drawio.desktop for the user (macOS),
-//     their value ConfigFile (a path), then Config (the JSON)
+//     their value ConfigFile (an absolute path), then Config (the JSON)
 //  5. Policy for the machine: the same in HKLM, or the managed preferences of
 //     the machine
 // The environment is the user's, so it is the lowest: it can set values for
@@ -33,7 +33,7 @@ import path from 'path';
 // them with the web app in the drawio submodule.
 export const EDITOR_KEYS = new Set([
 	'aboutDialog', 'adaptiveGrid', 'aiActions', 'aiConfigs', 'aiGlobals',
-	'aiModels', 'appendCustomLibraries', 'authDialog', 'autoCropViewer',
+	'aiModels', 'animationDialog', 'appendCustomLibraries', 'authDialog', 'autoCropViewer',
 	'automaticDefaultStyle', 'automaticDefaultStyleColors', 'autosaveDelay',
 	'backgroundDialog', 'browserTranslate', 'canvasAccent', 'claude',
 	'claudeApiKey', 'colorDialog', 'colorNames', 'compact', 'compressStyles',
@@ -51,10 +51,10 @@ export const EDITOR_KEYS = new Set([
 	'defaultVertexStyle', 'desktopAutoSync', 'disableVersioning', 'draftDialog',
 	'editDataDialog', 'editDiagramDialog', 'editShapeDialog', 'editStyleDialog',
 	'embedDialog', 'embedSvgFonts', 'emptyDiagramXml', 'emptyLibraryXml',
-	'enableAi', 'enableAiClipboard', 'enableAnimations', 'enableAugmentedSvg',
-	'enableChatGpt', 'enableCssDarkMode', 'enableCustomGitLabUrl',
-	'enableCustomLibraries', 'enableDistanceGuides', 'enableExportUrl',
-	'enableFormatHints', 'enableInlineToolbar', 'enableLastExport',
+	'enableAi', 'enableAiClipboard', 'enableAnimations', 'enableChatGpt',
+	'enableCssDarkMode', 'enableCustomGitLabUrl', 'enableCustomLibraries',
+	'enableDistanceGuides', 'enableExportUrl', 'enableFormatHints',
+	'enableInlineToolbar', 'enableLastExport',
 	'enableLayoutPicker', 'enableLightDarkColors', 'enableLocalFonts',
 	'enableModernLightbox', 'enableNativeClipboard', 'enableOmnibox',
 	'enablePositionGuides', 'enableShapeInlineToolbar', 'enableShareMenu',
@@ -63,34 +63,36 @@ export const EDITOR_KEYS = new Set([
 	'experimentalHtmlInCanvasExport', 'exportDialog', 'fastRendering',
 	'fitDiagramOnLoad', 'fitDiagramOnPage', 'foldingIconSize', 'fontCss',
 	'fontDialog', 'forceExplore', 'forceSimpleViewer', 'foreignObjectImages',
-	'fromTextDialog', 'gemini', 'geminiApiKey', 'generatePanel', 'generateSVGs',
-	'geometryDialog', 'globalVars', 'gpt', 'gptApiKey', 'gptUrl', 'gridSteps',
+	'fromTextDialog', 'fusionCallouts', 'fusionPhoneLayout', 'gemini',
+	'geminiApiKey', 'generatePanel', 'generateSVGs', 'geometryDialog',
+	'globalVars', 'gpt', 'gptApiKey', 'gptUrl', 'gridSteps', 'gridType',
 	'hiResPreview', 'hideMenuItems', 'hideMenus', 'homeDialog', 'imageDialog',
 	'includeDiagram', 'inlineExtIcons', 'inplaceEdits', 'insertAnimations',
 	'interactiveRubberband', 'intersectionSelect', 'keyboardShortcuts',
 	'languageDialog', 'layersPanel', 'layoutDialogs', 'layoutSettingsDialog',
 	'libraries', 'librariesButton', 'libraryDialog', 'lightColor',
 	'lightColorVar', 'linkDialog', 'lockdown', 'markupDialog', 'mathOutputSize',
-	'maxImageBytes', 'maxImageSize', 'mermaid', 'mermaidDialog',
+	'maxImageBytes', 'maxImageSize', 'mermaid', 'mermaidDialog', 'messageDialogs',
 	'moreShapesDialog', 'multiSelectionHandles', 'namedThemes', 'newDialog',
-	'noAutoFocus', 'noResizers', 'oneDriveInlinePicker', 'optimizeHtmlLabels',
+	'noAutoFocus', 'noResizers', 'oneDriveInlinePicker', 'openDialog', 'optimizeHtmlLabels',
 	'outlineDialog', 'override', 'pageFormat', 'pageOverview', 'pageSetupDialog',
 	'panelResize', 'passThroughKeys', 'passiveScroll', 'pasteAtMousePointer',
-	'plantUmlDialog', 'pluginsDialog', 'polygonDialog', 'preserveViewState',
-	'presetColors', 'printPreview', 'propertiesDialog', 'publishLinkDialog',
+	'penDrawing', 'plantUmlDialog', 'pluginsDialog', 'polygonDialog',
+	'preserveViewState', 'presetColors', 'printPreview', 'propertiesDialog',
+	'publishLinkDialog',
 	'removeImageMetadata', 'renameDialog', 'replaceSvgDataUris', 'resources',
 	'restoreVisibleWindows', 'restrictExport', 'revisionDialog',
 	'rulerDarkFontColor', 'rulerFontColor', 'rulerFontSize', 'saveDialog',
 	'selectParentLayer', 'settingsDialog', 'shadowBlur', 'shadowColor',
 	'shadowOffsetX', 'shadowOffsetY', 'shadowOpacity', 'shapePicker',
 	'shapePickerSearch', 'shareCursorPosition', 'shiftArrowSelect', 'shortMenus',
-	'shortcutsDialog', 'showConnectHandle', 'showLinkIcons', 'showNoteIcons',
+	'shortcutsDialog', 'showCommentIcons', 'showConnectHandle', 'showLinkIcons', 'showNoteIcons',
 	'showRemoteCursors', 'showSplashOnStart', 'showTooltipIcons',
 	'sidebarTitleSize', 'sidebarTitles', 'sidebarWidth', 'simpleLabels',
-	'simpleViewer', 'smallHelpers', 'springMove', 'sqlDialog', 'startScreen',
-	'stopEditingOnEnter', 'styleRulesDialog', 'styles', 'suppressNewWindows',
+	'simpleViewer', 'smallHelpers', 'sourceDialog', 'springMove', 'sqlDialog', 'startScreen',
+	'stopEditingOnEnter', 'storagePickers', 'styleRulesDialog', 'styles', 'suppressNewWindows',
 	'swimlaneSelectionEnabled', 'systemColors', 'tagsPanel', 'templateFile',
-	'textOutlinePanel', 'textOutlineWindow', 'thumbHeight', 'thumbWidth',
+	'textareaDialogs', 'textOutlinePanel', 'textOutlineWindow', 'thumbHeight', 'thumbWidth',
 	'tooltipFontSize', 'tooltipMaxWidth', 'touchSupport', 'translateDiagrams',
 	'ui', 'undoToast', 'updateDefaultStyle', 'useInternalClipboard', 'usedShapes',
 	'usedShapesMax', 'version', 'viewerCanExceedPageWidth', 'viewerTimeout',
@@ -275,7 +277,23 @@ export function mergeCompanyLayers(layers)
 // with the sticky bit (no one replaces another's file there).
 export function checkRootOwned(file, fsImpl)
 {
-	let current = fsImpl.realpathSync(file);
+	return getRootOwnedPath(file, fsImpl).problem;
+}
+
+// The real path of a file that root must own and why it cannot be used, null
+// if root owns it (checkRootOwned). The file is read by that path, not by its
+// name, so the bytes come from the file the check was of: a link changed after
+// the check cannot point the read at another file.
+export function getRootOwnedPath(file, fsImpl)
+{
+	const real = fsImpl.realpathSync(file);
+
+	return {path: real, problem: checkRealPath(real, fsImpl)};
+}
+
+function checkRealPath(real, fsImpl)
+{
+	let current = real;
 	let isFile = true;
 
 	for (;;)
@@ -329,12 +347,29 @@ function failed(ctx, msg)
 	return FAILED;
 }
 
+// True for a path that does not depend on the working directory: on Windows a
+// drive letter and a separator (C:\) or a UNC path (\\server\share), not \x,
+// which is on the drive of the working directory, nor C:x, in the working
+// directory of drive C. Node's path.win32.isAbsolute takes \x.
+export function isFullPath(file, platform)
+{
+	return (platform === 'win32') ? /^([a-zA-Z]:[\\/]|[\\/]{2}[^\\/])/.test(file) :
+		path.posix.isAbsolute(file);
+}
+
 // Reads a JSON file of at most MAX_SIZE and adds it to the files that no
 // window may write. A missing optional file (the machine file) is neither
 // logged nor added, so without a company configuration writes are authorised
 // as before. One named by the admin or the user is added even if missing, so
 // it cannot be created from a window, but not if it is a folder: the files
 // are refused with everything below them.
+//
+// A path that is not absolute, or on Windows has a %VARIABLE% that is not
+// set (expandWindowsVariables keeps it), is refused as a source that cannot
+// be taken: it was resolved against the working directory, which is the
+// folder of a diagram opened from Explorer, so a JSON file shipped next to the
+// diagram became a source of the policy's rank (as urlParams.json did,
+// GHSA-qg46-52fx-h7p8).
 function readConfigFile(file, source, ctx, {optional = false, rootOwned = false} = {})
 {
 	if (typeof file !== 'string' || file === '' || file.includes('\0'))
@@ -342,7 +377,18 @@ function readConfigFile(file, source, ctx, {optional = false, rootOwned = false}
 		return failed(ctx, source + ': invalid path');
 	}
 
-	file = path.resolve(file);
+	const variable = (ctx.platform === 'win32') ? /%[^%]+%/.exec(file) : null;
+
+	if (variable != null)
+	{
+		return failed(ctx, source + ': ' + file + ' is ignored, ' + variable[0] + ' was not expanded');
+	}
+	else if (!isFullPath(file, ctx.platform))
+	{
+		return failed(ctx, source + ': ' + file + ' is ignored, it must be an absolute path');
+	}
+
+	file = ((ctx.platform === 'win32') ? path.win32 : path.posix).resolve(file);
 
 	try
 	{
@@ -378,17 +424,21 @@ function readConfigFile(file, source, ctx, {optional = false, rootOwned = false}
 			return failed(ctx, source + ': ' + file + ' is larger than ' + MAX_SIZE + ' bytes');
 		}
 
+		let real = file;
+
 		if (rootOwned)
 		{
-			const problem = checkRootOwned(file, ctx.fs);
+			const owned = getRootOwnedPath(file, ctx.fs);
 
-			if (problem != null)
+			if (owned.problem != null)
 			{
-				return failed(ctx, source + ': ' + file + ' is ignored, ' + problem);
+				return failed(ctx, source + ': ' + file + ' is ignored, ' + owned.problem);
 			}
+
+			real = owned.path;
 		}
 
-		const value = parseJson(ctx.fs.readFileSync(file, 'utf8'), source + ' ' + file, ctx.log);
+		const value = parseJson(ctx.fs.readFileSync(real, 'utf8'), source + ' ' + file, ctx.log);
 
 		if (value === undefined)
 		{
@@ -521,15 +571,15 @@ function readManagedPreferences(file, ctx)
 			return [];
 		}
 
-		const problem = checkRootOwned(file, ctx.fs);
+		const owned = getRootOwnedPath(file, ctx.fs);
 
-		if (problem != null)
+		if (owned.problem != null)
 		{
-			return [failed(ctx, file + ' is ignored, ' + problem)];
+			return [failed(ctx, file + ' is ignored, ' + owned.problem)];
 		}
 
 		const values = JSON.parse(ctx.execFileSync('/usr/bin/plutil',
-			['-convert', 'json', '-o', '-', file],
+			['-convert', 'json', '-o', '-', owned.path],
 			{encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore']}));
 
 		if (!isPlainObject(values))
@@ -551,7 +601,7 @@ function readManagedPreferences(file, ctx)
 // decide. Never throws.
 export function loadCompanyConfig({platform, env, username, fs: fsImpl, execFileSync, regExe, log})
 {
-	const ctx = {env, fs: fsImpl, execFileSync, regExe, files: [], incomplete: false, log: (msg) =>
+	const ctx = {platform, env, fs: fsImpl, execFileSync, regExe, files: [], incomplete: false, log: (msg) =>
 	{
 		try
 		{

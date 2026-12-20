@@ -65,9 +65,15 @@ function getWebKeys()
 	return keys;
 }
 
-test('the allowed keys are those of the web app', {skip: !fs.existsSync(editorFile) &&
+// Skipped without the submodule, except in CI (CI is set on GitHub Actions),
+// where a skip hid a submodule update that added keys
+const hasWebApp = fs.existsSync(editorFile);
+
+test('the allowed keys are those of the web app', {skip: !hasWebApp && !process.env.CI &&
 	'the drawio submodule is not checked out'}, () =>
 {
+	assert.ok(hasWebApp, 'the drawio submodule is not checked out (' + editorFile +
+		'), check it out in this CI job');
 	const web = getWebKeys();
 	const missing = [...web].filter((key) => !EDITOR_KEYS.has(key) && !DENIED_KEYS.has(key)).sort();
 	const stale = [...EDITOR_KEYS].filter((key) => !web.has(key)).sort();

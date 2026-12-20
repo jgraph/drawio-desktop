@@ -343,7 +343,7 @@ function blessPath(p)
 	try
 	{
 		const resolved = path.resolve(p);
-		blessedPaths.add(resolved);
+		let realpath = null;
 
 		// Must be the native realpath that canonicalisePath checks against.
 		// Node's JS walker (fs.realpathSync) keeps mapped and subst drive
@@ -352,7 +352,7 @@ function blessPath(p)
 		// on network drives were refused [jgraph/drawio-desktop#2559].
 		try
 		{
-			blessedPaths.add(fs.realpathSync.native(resolved));
+			realpath = fs.realpathSync.native(resolved);
 		}
 		catch (e)
 		{
@@ -360,9 +360,24 @@ function blessPath(p)
 			// its canonical destination before the file exists too.
 			try
 			{
-				blessedPaths.add(path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved)));
+				realpath = path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved));
 			}
 			catch (e2) {} // Some filesystems do not support realpath.
+		}
+
+		// canonicalisePath refuses every use of a path in the program folder,
+		// so remembering one (a file in the .app given on the command line)
+		// would only take the place of a path in use
+		if (isInsideFolders(realpath ?? resolved, getFolderForms(appBaseDir), isWin))
+		{
+			return;
+		}
+
+		blessedPaths.add(resolved);
+
+		if (realpath != null)
+		{
+			blessedPaths.add(realpath);
 		}
 
 		persistBlessedPaths();
@@ -624,7 +639,7 @@ async function migrateLegacyLibrariesOnce(webContents)
 					// Company libraries, which the preload adds to the
 					// settings, stay read-only (ConfigPathGrants.trust)
 					if (libPath && fs.existsSync(libPath) &&
-						!configPathGrants.isTrustedFile(libPath))
+						!(await configPathGrants.isTrustedFile(libPath)))
 					{
 						blessPath(libPath);
 					}
@@ -776,6 +791,8 @@ function createWindow (opt = {})
 	// app-load-finished message (see the handler next to rendererReq), and only
 	// this window may read them
 	const configOwner = mainWindow.webContents;
+	// Saves wait for the company files, queued ahead of this window's files
+	getCompanyConfigFiles();
 	configPathGrants.register(configOwner);
 	companyConfigWindows.add(configOwner);
 
@@ -2025,7 +2042,7 @@ app.whenReady().then(() =>
 	{
 		return [{
 			id: 'checkForUpdates',
-			label: 'Check for updates',
+			label: 'Check for Updates…',
 			visible: updateState.status != 'downloaded',
 			click: () => checkForUpdatesFn()
 		}, {
@@ -2041,7 +2058,7 @@ app.whenReady().then(() =>
 			enabled: !isEnforced(companyConfig, 'autoUpdate'),
 			click: (menuItem) => setAutoUpdateEnabled(menuItem.checked)
 		}, {
-			label: 'Set Update Check Interval...',
+			label: 'Set Update Check Interval…',
 			click: setUpdateIntervalFn
 		}];
 	}
@@ -2070,21 +2087,6 @@ app.whenReady().then(() =>
 			}
 		});
 	}
-
-	let zoomIn = {
-		label: 'Zoom In',
-		click: zoomInFn
-	};
-
-	let zoomOut = {
-		label: 'Zoom Out',
-		click: zoomOutFn
-	};
-
-	let resetZoom = {
-		label: 'Actual Size',
-		click: resetZoomFn
-	};
 
 	ipcMain.on('checkForUpdates', checkForUpdatesFn);
 
@@ -2117,22 +2119,22 @@ app.whenReady().then(() =>
 
 	if (appMenu != null)
 	{
-		appMenu.start(() => ({
+		// The standard About panel, the version without the build number
+		app.setAboutPanelOptions({
+			applicationName: app.name,
+			applicationVersion: app.getVersion(),
+			version: ''
+		});
+
+		appMenu.start((settings) => ({
 			label: app.name,
 			submenu: [
-				{
-					label: 'About ' + app.name,
-					click() { shell.openExternal('https://www.drawio.com'); }
-				},
-				{
-					label: 'Support',
-					click() { shell.openExternal('https://github.com/jgraph/drawio-desktop/issues'); }
-				},
-				...(updateMode != 'off' ? getUpdateItems() : []),
+				{ role: 'about' },
+				...(updateMode != 'off' ? [{ type: 'separator' }].concat(getUpdateItems()) : []),
 				{ type: 'separator' },
-				resetZoom,
-				zoomIn,
-				zoomOut,
+				settings,
+				{ type: 'separator' },
+				{ role: 'services' },
 				{ type: 'separator' },
 				{ role: 'hide' },
 				{ role: 'hideothers' },
@@ -2159,7 +2161,20 @@ app.whenReady().then(() =>
 				{ role: 'pasteAndMatchStyle' },
 				{ role: 'selectAll' }
 			]
-		}]);
+		}], {
+			label: 'Window',
+			role: 'window',
+			submenu: [
+				// Without Command+M, which is Edit Data in the editor
+				{
+					label: 'Minimize',
+					click: (menuItem, focused) => focused?.minimize()
+				},
+				{ role: 'zoom' },
+				{ type: 'separator' },
+				{ role: 'front' }
+			]
+		});
 	}
 	else //hide  menubar in win/linux
 	{
@@ -3711,13 +3726,28 @@ function getFolderForms(folder)
 	return forms;
 }
 
+// A promise of the company configuration's files in both forms. Looked up
+// asynchronously: a ConfigFile on a share that does not answer held the main
+// process, and every window, for the network timeout at the first save. The
+// lookups are queued with those of the configured files, so a share that does
+// not answer holds no more than a few of libuv's threads.
 let companyConfigFiles = null;
 
 function getCompanyConfigFiles()
 {
 	if (companyConfigFiles == null)
 	{
-		companyConfigFiles = companyConfig.files.flatMap(getFolderForms);
+		companyConfigFiles = Promise.all(companyConfig.files.map(async (file) =>
+		{
+			try
+			{
+				return [file, await configPathGrants.realpath(file)];
+			}
+			catch (e)
+			{
+				return [file]; // Missing, or no realpath on this file system
+			}
+		})).then((forms) => forms.flat());
 	}
 
 	return companyConfigFiles;
@@ -3844,8 +3874,10 @@ async function assertWritablePath(p)
 	}
 
 	// and to the files of the company configuration, wherever they are
-	if (isInsideFolders(realpath, getCompanyConfigFiles(), isWin) ||
-		isInsideFolders(resolved, getCompanyConfigFiles(), isWin))
+	const companyFiles = await getCompanyConfigFiles();
+
+	if (isInsideFolders(realpath, companyFiles, isWin) ||
+		isInsideFolders(resolved, companyFiles, isWin))
 	{
 		throw new Error('path not authorised');
 	}

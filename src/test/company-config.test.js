@@ -9,7 +9,7 @@ import { loadCompanyConfig, parseCompanyConfig, parseRegQuery, checkRootOwned,
 	getCompanyConfigFile, getDesktopSetting, isEnforced, isUpdateDisabled,
 	getEditorLayer, isEmptyCompanyConfig, mergeCompanyLayers, getTrustedUrls, MAX_SIZE,
 	keepDesktopSettings, EDITOR_KEYS, DENIED_KEYS, TRUSTED_URLS_KEY,
-	DESKTOP_RECORD_KEY } from '../main/company-config.js';
+	DESKTOP_RECORD_KEY, isFullPath } from '../main/company-config.js';
 import { ConfigPathGrants, collectConfigPaths } from '../main/config-paths.js';
 import vm from 'vm';
 import { fileURLToPath } from 'url';
@@ -28,11 +28,14 @@ function enoent(file)
 }
 
 // files maps a POSIX path to its content or to {content, uid, gid, mode, size}.
-// Folders above them are root's with mode 755 unless listed in dirs.
-function fakeFs(files, dirs = {})
+// Folders above them are root's with mode 755 unless listed in dirs. links
+// maps a path to the real path it is a link to, read at each call.
+function fakeFs(files, dirs = {}, links = {})
 {
-	const entry = (file) =>
+	const entry = (name) =>
 	{
+		const file = Object.prototype.hasOwnProperty.call(links, name) ? links[name] : name;
+
 		if (Object.prototype.hasOwnProperty.call(files, file))
 		{
 			const value = files[file];
@@ -75,7 +78,7 @@ function fakeFs(files, dirs = {})
 				throw enoent(file);
 			}
 
-			return file;
+			return Object.prototype.hasOwnProperty.call(links, file) ? links[file] : file;
 		},
 		existsSync(file)
 		{
@@ -242,7 +245,7 @@ describe('loadCompanyConfig', () =>
 
 	test('reads DRAWIO_CONFIG and DRAWIO_CONFIG_FILE', () =>
 	{
-		const file = path.resolve('/home/alice/drawio.json');
+		const file = '/home/alice/drawio.json';
 		const {result, logged} = load({
 			env: {DRAWIO_CONFIG: json({enforced: {enableAi: false}}), DRAWIO_CONFIG_FILE: file},
 			fs: fakeFs({[file]: json({defaultGridSize: 25})})
@@ -256,7 +259,7 @@ describe('loadCompanyConfig', () =>
 
 	test('puts DRAWIO_CONFIG above DRAWIO_CONFIG_FILE and the machine file above both', () =>
 	{
-		const file = path.resolve('/home/alice/drawio.json');
+		const file = '/home/alice/drawio.json';
 		const {result} = load({
 			env: {
 				DRAWIO_CONFIG_FILE: file,
@@ -287,7 +290,7 @@ describe('loadCompanyConfig', () =>
 
 	test('logs invalid JSON in each source and keeps the others', () =>
 	{
-		const file = path.resolve('/home/alice/broken.json');
+		const file = '/home/alice/broken.json';
 		const {result, logged} = load({
 			env: {DRAWIO_CONFIG: '{enforced: ', DRAWIO_CONFIG_FILE: file},
 			fs: fakeFs({[file]: 'not json', [LINUX_FILE]: json({enforced: {enableAi: false}})})
@@ -302,7 +305,7 @@ describe('loadCompanyConfig', () =>
 
 	test('logs a DRAWIO_CONFIG_FILE that does not exist, not a missing machine file', () =>
 	{
-		const file = path.resolve('/home/alice/missing.json');
+		const file = '/home/alice/missing.json';
 		const {result, logged} = load({env: {DRAWIO_CONFIG_FILE: file}});
 
 		assert.deepEqual(result.defaults, {});
@@ -317,6 +320,29 @@ describe('loadCompanyConfig', () =>
 		const {logged} = load({env: {DRAWIO_CONFIG: '  ', DRAWIO_CONFIG_FILE: ''}});
 
 		assert.deepEqual(logged, []);
+	});
+
+	// A relative path was resolved against the working directory, the folder
+	// of a diagram opened from a file manager, so it named a file shipped next
+	// to the diagram. Refused as a source that cannot be read: the keys of the
+	// sources above it are decided, the others keep what earlier starts wrote.
+	test('refuses a DRAWIO_CONFIG_FILE that is not an absolute path', () =>
+	{
+		for (const file of ['drawio.json', './drawio.json', '../share/drawio.json', '~/drawio.json'])
+		{
+			const fsImpl = fakeFs({[path.posix.resolve(file)]: json({enforced: {enableAi: false}})});
+			const {result, logged} = load({fs: fsImpl, env: {DRAWIO_CONFIG_FILE: file,
+				DRAWIO_CONFIG: json({defaults: {zoomWheel: true}})}});
+
+			assert.deepEqual(logged, ['Company configuration: DRAWIO_CONFIG_FILE: ' + file +
+				' is ignored, it must be an absolute path'], file);
+			assert.equal(result.incomplete, true, file);
+			assert.deepEqual(result.enforced, {}, file);
+			assert.deepEqual(result.defaults, {zoomWheel: true}, file);
+			assert.deepEqual(result.decided, ['zoomWheel'], file);
+			assert.deepEqual(result.files, [], file);
+			assert.deepEqual(fsImpl.reads, [], file);
+		}
 	});
 
 	test('strips a byte order mark', () =>
@@ -385,6 +411,31 @@ describe('loadCompanyConfig', () =>
 
 		assert.deepEqual(result.enforced, {enableAi: false});
 		assert.deepEqual(logged, []);
+	});
+
+	// The check is of the real path: a link that changes after it must not
+	// point the read at a file of a user
+	test('reads the machine file by the real path that it checked', () =>
+	{
+		const real = '/opt/company/drawio/company-config.json';
+		const mine = '/home/alice/company-config.json';
+		const links = {[LINUX_FILE]: real};
+		const fsImpl = fakeFs({[real]: json({enforced: {enableAi: false}}),
+			[mine]: {content: json({enforced: {enableAi: true}}), uid: 1000}}, {}, links);
+		const realpathSync = fsImpl.realpathSync;
+		fsImpl.realpathSync = (file) =>
+		{
+			const result = realpathSync(file);
+			links[LINUX_FILE] = mine;
+
+			return result;
+		};
+		const {result, logged} = load({fs: fsImpl});
+
+		assert.deepEqual(logged, []);
+		assert.deepEqual(result.enforced, {enableAi: false});
+		assert.deepEqual(fsImpl.reads, [real]);
+		assert.deepEqual(result.files, [LINUX_FILE]);
 	});
 
 	test('reads the machine file of macOS', () =>
@@ -463,7 +514,7 @@ describe('Windows policy', () =>
 			platform: 'win32',
 			env: {PROGRAMDATA: 'C:\\ProgramData'},
 			execFileSync: exec,
-			fs: fakeFs({[path.resolve(file)]: json({enforced: {enableAi: false, defaultGridSize: 10}})})
+			fs: fakeFs({[file]: json({enforced: {enableAi: false, defaultGridSize: 10}})})
 		});
 
 		assert.deepEqual(logged, []);
@@ -473,7 +524,7 @@ describe('Windows policy', () =>
 		assert.equal(calls[0].file, 'C:\\Windows\\System32\\reg.exe');
 		assert.equal(calls[0].opts.windowsHide, true);
 		assert.ok(calls[0].opts.timeout > 0);
-		assert.ok(result.files.includes(path.resolve(file)));
+		assert.ok(result.files.includes(file));
 	});
 
 	// A source that could not be read may name any key, and decides the keys
@@ -485,7 +536,7 @@ describe('Windows policy', () =>
 			['Config', 'REG_SZ', json({defaults: {zoomWheel: true}})]]);
 		const hklm = regOutput(HKLM, [['Config', 'REG_SZ', json({enforced: {defaultGridSize: 10}})]]);
 		const env = {DRAWIO_CONFIG: json({defaults: {enableAi: true, defaultGridSize: 20}})};
-		const readable = fakeFs({[path.resolve(file)]: json({defaults: {sidebarTitles: true}})});
+		const readable = fakeFs({[file]: json({defaults: {sidebarTitles: true}})});
 		const missing = load({platform: 'win32', env, fs: fakeFs({}),
 			execFileSync: reg({[HKCU]: hkcu, [HKLM]: hklm}).exec}).result;
 
@@ -567,6 +618,76 @@ describe('Windows policy', () =>
 		const values = parseRegQuery(regOutput(HKLM, [['Config', 'REG_SZ', text]]), HKLM, {}, () => {});
 
 		assert.deepEqual(values, {Config: text});
+	});
+
+	// Each was resolved against the working directory, which is the folder of
+	// a diagram opened from Explorer: a relative path, one on the drive of the
+	// working directory (\x), one in the working directory of a drive (C:x),
+	// and a variable that is not set, which expansion keeps. A REG_SZ value is
+	// not expanded. Refused as a source that cannot be read, below Config.
+	test('refuses a ConfigFile that is not an absolute path or has a variable that is not set', () =>
+	{
+		for (const [type, value, problem] of [
+			['REG_SZ', 'drawio.json', 'it must be an absolute path'],
+			['REG_SZ', '..\\Corp\\drawio.json', 'it must be an absolute path'],
+			['REG_SZ', '\\Corp\\drawio.json', 'it must be an absolute path'],
+			['REG_SZ', '/Corp/drawio.json', 'it must be an absolute path'],
+			['REG_SZ', 'C:drawio.json', 'it must be an absolute path'],
+			['REG_EXPAND_SZ', '%CORP%\\drawio.json', '%CORP% was not expanded'],
+			['REG_EXPAND_SZ', 'C:\\%CORP%\\drawio.json', '%CORP% was not expanded'],
+			['REG_SZ', '%ProgramData%\\Corp\\drawio.json', '%ProgramData% was not expanded']])
+		{
+			const fsImpl = fakeFs({});
+			const {result, logged} = load({
+				platform: 'win32',
+				env: {PROGRAMDATA: 'C:\\ProgramData'},
+				fs: fsImpl,
+				execFileSync: reg({[HKLM]: regOutput(HKLM, [['ConfigFile', type, value],
+					['Config', 'REG_SZ', json({defaults: {zoomWheel: true}})]])}).exec
+			});
+
+			assert.deepEqual(logged, ['Company configuration: ' + HKLM + ' ConfigFile: ' + value +
+				' is ignored, ' + problem], value);
+			assert.equal(result.incomplete, true, value);
+			assert.deepEqual(result.defaults, {zoomWheel: true}, value);
+			assert.deepEqual(result.enforced, {}, value);
+			assert.deepEqual(result.decided, ['zoomWheel'], value);
+			assert.deepEqual(result.files, [], value);
+			assert.deepEqual(fsImpl.reads, [], value);
+		}
+
+		for (const file of ['drawio.json', '\\Users\\alice\\drawio.json', '%APPDATA%\\drawio.json'])
+		{
+			const {result, logged} = load({platform: 'win32', env: {DRAWIO_CONFIG_FILE: file},
+				execFileSync: reg({}).exec});
+
+			assert.equal(logged.length, 1, file);
+			assert.ok(logged[0].startsWith('Company configuration: DRAWIO_CONFIG_FILE: ' + file +
+				' is ignored, '), logged[0]);
+			assert.equal(result.incomplete, true, file);
+		}
+	});
+
+	test('reads a ConfigFile whose variables are set, with either separator', () =>
+	{
+		const file = 'C:\\Corp\\drawio\\company-config.json';
+
+		for (const [type, value] of [['REG_EXPAND_SZ', '%Corp%\\drawio\\company-config.json'],
+			['REG_SZ', 'C:/Corp/drawio/company-config.json'],
+			['REG_SZ', 'C:\\Corp\\old\\..\\drawio\\company-config.json']])
+		{
+			const {result, logged} = load({
+				platform: 'win32',
+				env: {CORP: 'C:\\Corp'},
+				fs: fakeFs({[file]: json({enforced: {enableAi: false}})}),
+				execFileSync: reg({[HKLM]: regOutput(HKLM, [['ConfigFile', type, value]])}).exec
+			});
+
+			assert.deepEqual(logged, [], value);
+			assert.equal(result.incomplete, false, value);
+			assert.deepEqual(result.enforced, {enableAi: false}, value);
+			assert.deepEqual(result.files, [file], value);
+		}
 	});
 });
 
@@ -665,6 +786,46 @@ describe('macOS managed preferences', () =>
 
 		assert.deepEqual(calls, []);
 	});
+
+	test('converts the managed preferences of the real path that it checked', () =>
+	{
+		const real = '/var/db/ManagedPreferences/com.jgraph.drawio.desktop.plist';
+		const {exec, calls} = plutil({[real]: {Config: {enforced: {enableAi: false}}}});
+		const {result, logged} = load({platform: 'darwin', execFileSync: exec,
+			fs: fakeFs({[real]: 'plist'}, {}, {[MANAGED]: real})});
+
+		assert.deepEqual(logged, []);
+		assert.deepEqual(result.enforced, {enableAi: false});
+		assert.deepEqual(calls, [['/usr/bin/plutil', '-convert', 'json', '-o', '-', real]]);
+	});
+});
+
+describe('isFullPath', () =>
+{
+	test('takes only paths that do not depend on the working directory', () =>
+	{
+		for (const file of ['C:\\Corp\\drawio.json', 'c:/Corp/drawio.json', '\\\\fs01\\drawio\\x.json',
+			'//fs01/drawio/x.json', '\\\\?\\C:\\Corp\\x.json'])
+		{
+			assert.equal(isFullPath(file, 'win32'), true, file);
+		}
+
+		for (const file of ['drawio.json', '.\\drawio.json', '..\\drawio.json', '\\Corp\\drawio.json',
+			'/Corp/drawio.json', 'C:drawio.json', 'C:', ''])
+		{
+			assert.equal(isFullPath(file, 'win32'), false, file);
+		}
+
+		for (const platform of ['linux', 'darwin'])
+		{
+			assert.equal(isFullPath('/etc/draw.io/company-config.json', platform), true, platform);
+
+			for (const file of ['drawio.json', './drawio.json', '~/drawio.json', 'C:\\Corp\\drawio.json'])
+			{
+				assert.equal(isFullPath(file, platform), false, platform + ' ' + file);
+			}
+		}
+	});
 });
 
 describe('checkRootOwned', () =>
@@ -734,7 +895,7 @@ describe('desktop settings', () =>
 // incomplete, so a start keeps what earlier starts wrote (company-storage.js)
 describe('incomplete', () =>
 {
-	const file = path.resolve('/mnt/share/drawio.json');
+	const file = '/mnt/share/drawio.json';
 
 	test('is set for a named file that cannot be read, is not a file or is not JSON', () =>
 	{
@@ -795,7 +956,7 @@ describe('incomplete', () =>
 	// Else every save under it was refused as a company file
 	test('names no folder in files', () =>
 	{
-		const folder = path.resolve('/home/alice');
+		const folder = '/home/alice';
 		const {result, logged} = load({env: {DRAWIO_CONFIG_FILE: folder},
 			fs: fakeFs({[folder + '/diagram.drawio']: '<mxfile/>'})});
 
@@ -1020,7 +1181,7 @@ describe('keepDesktopSettings', () =>
 		// share is the content of the file, null where the share cannot be reached
 		const start = (share, env, store) =>
 		{
-			const file = path.resolve(SHARE);
+			const file = SHARE;
 			const fsImpl = fakeFs((share != null) ? {[file]: share} : {});
 
 			if (share == null)

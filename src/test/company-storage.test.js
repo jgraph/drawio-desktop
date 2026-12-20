@@ -4,7 +4,6 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyCompanyConfiguration, getCompanyReply } from '../main/company-storage.js';
 import { loadCompanyConfig } from '../main/company-config.js';
-import path from 'path';
 
 // localStorage as a plain object of strings, changed like the preload does
 function start(storage, company)
@@ -448,7 +447,7 @@ describe('a start where a company source cannot be read', () =>
 	// which ranks above DRAWIO_CONFIG
 	function loadPolicy(share, inline)
 	{
-		const file = path.resolve(POLICY_FILE);
+		const file = POLICY_FILE;
 		const fs = {
 			statSync: (f) => (f === file && share != null) ? {isFile: () => true, size: share.length} :
 				fail(f, (f === file) ? 'EHOSTDOWN' : 'ENOENT'),

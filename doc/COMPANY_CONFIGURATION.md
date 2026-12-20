@@ -31,7 +31,7 @@ Keys that only a lower source names still apply.
 
 | # | Source | Platform |
 |---|--------|----------|
-| 1 | `DRAWIO_CONFIG_FILE`: environment variable holding the path of a JSON file | all |
+| 1 | `DRAWIO_CONFIG_FILE`: environment variable holding the absolute path of a JSON file | all |
 | 2 | `DRAWIO_CONFIG`: environment variable holding the JSON | all |
 | 3 | Machine file `/etc/draw.io/company-config.json` | Linux |
 |   | Machine file `/Library/Application Support/draw.io/company-config.json` | macOS |
@@ -78,7 +78,7 @@ A full example:
     "enableSpellCheck": true
   },
   "enforced": {
-    "enableAi": false,
+    "isGoogleFontsEnabled": false,
     "enableStoreBkp": true,
     "autoUpdate": false
   }
@@ -153,8 +153,12 @@ Windows has no machine file, because every user can create files in
 
 - `Config`: the JSON itself, on one line. Recommended: it needs no file, and
   only administrators can change the policy key.
-- `ConfigFile`: the path of a JSON file. Put the file where only administrators
-  can change it, such as a folder under `C:\Program Files`.
+- `ConfigFile`: the absolute path of a JSON file, with a drive letter
+  (`C:\...`) or a network path (`\\server\share\...`). Put the file where
+  only administrators can change it, such as a folder under `C:\Program Files`.
+  A `%VARIABLE%` that is not set for the user is not expanded, nor is any in a
+  `REG_SZ` value: draw.io then ignores the path (see
+  [Errors and bad input](#errors-and-bad-input)).
 
 Write any character outside ASCII in the JSON as a `\u` escape (`\u00e9` for
 `é`). A value with other characters is ignored and logged, because `reg.exe`
@@ -176,7 +180,7 @@ PowerShell host:
 
 ```powershell
 $key = 'HKLM:\SOFTWARE\Policies\JGraph\draw.io'
-$json = '{"defaults":{"pageFormat":{"width":1169,"height":827}},"enforced":{"enableAi":false,"autoUpdate":false}}'
+$json = '{"defaults":{"pageFormat":{"width":1169,"height":827}},"enforced":{"isGoogleFontsEnabled":false,"autoUpdate":false}}'
 if (-not (Test-Path $key)) { New-Item -Path $key -Force | Out-Null }
 Set-ItemProperty -Path $key -Name Config -Value $json -Type String
 ```
@@ -202,7 +206,7 @@ at a start on the network. For laptops, use `Config` or a local file.
 Use the preference domain `com.jgraph.drawio.desktop` with:
 
 - `Config`, either a dictionary in the format above or a string holding the JSON
-- `ConfigFile` (string), the path of a JSON file
+- `ConfigFile` (string), the absolute path of a JSON file
 
 A device profile applies to every user of the Mac, a user profile to one user.
 draw.io reads the plist with `/usr/bin/plutil`, and only if `root` owns it, as
@@ -244,7 +248,7 @@ custom settings of the domain `com.jgraph.drawio.desktop` instead:
         </dict>
         <key>enforced</key>
         <dict>
-          <key>enableAi</key><false/>
+          <key>isGoogleFontsEnabled</key><false/>
           <key>autoUpdate</key><false/>
         </dict>
       </dict>
@@ -279,11 +283,12 @@ read.
 ### Scripts, containers and tests: environment variables
 
 ```sh
-DRAWIO_CONFIG='{"enforced":{"enableAi":false}}' drawio
+DRAWIO_CONFIG='{"enforced":{"isGoogleFontsEnabled":false}}' drawio
 DRAWIO_CONFIG_FILE=/opt/company/drawio/company-config.json drawio
 ```
 
-An empty variable counts as not set.
+An empty variable counts as not set. `DRAWIO_CONFIG_FILE` must be an absolute
+path.
 
 ## Checking a rollout
 
@@ -334,6 +339,14 @@ key, is skipped, the other sources still apply, and a line starting with
 - **A missing machine file** is not logged: it means there is no company
   configuration. A missing file that `ConfigFile` or `DRAWIO_CONFIG_FILE`
   names is logged, and counts as a source that cannot be read.
+- **A `ConfigFile` or `DRAWIO_CONFIG_FILE` that is not an absolute path**
+  (`drawio.json`, `..\drawio.json`, and on Windows also `\Corp\drawio.json`
+  or `C:drawio.json`, which depend on the current drive), or on Windows one
+  that still has a `%VARIABLE%` after expansion: ignored, and counts as a
+  source that cannot be read. Such a path would name a file in the folder
+  draw.io was started in, which is the folder of a diagram opened by
+  double-clicking it, so a file shipped next to a diagram could set the
+  company configuration.
 - **Registry values** that are not `REG_SZ` or `REG_EXPAND_SZ`, or have
   characters outside ASCII: ignored.
 - If the user's Extras > Configuration is not valid JSON, draw.io leaves it
@@ -383,24 +396,24 @@ Configuration keys, described in the
 [draw.io configuration documentation](https://www.drawio.com/doc/faq/configure-diagram-editor):
 
 <!-- keys:begin -->
-- **A**: `aboutDialog`, `adaptiveGrid`, `aiActions`, `aiConfigs`, `aiGlobals`, `aiModels`, `appendCustomLibraries`, `authDialog`, `autoCropViewer`, `automaticDefaultStyle`, `automaticDefaultStyleColors`, `autosaveDelay`
+- **A**: `aboutDialog`, `adaptiveGrid`, `aiActions`, `aiConfigs`, `aiGlobals`, `aiModels`, `animationDialog`, `appendCustomLibraries`, `authDialog`, `autoCropViewer`, `automaticDefaultStyle`, `automaticDefaultStyleColors`, `autosaveDelay`
 - **B**: `backgroundDialog`, `browserTranslate`
 - **C**: `canvasAccent`, `claude`, `claudeApiKey`, `colorDialog`, `colorNames`, `compact`, `compressStyles`, `compressXml`, `configDialog`, `connectionPointsDialog`, `copyOnConnect`, `cropDialog`, `css`, `csvDialog`, `customColorSchemes`, `customCss`, `customFonts`, `customPresetColors`, `customTemplates`
 - **D**: `darkColor`, `darkColorVar`, `dataSourcesDialog`, `debug`, `defaultAdaptiveColors`, `defaultColors`, `defaultColorSchemes`, `defaultConnectable`, `defaultConnectionArrowsEnabled`, `defaultCustomLibraries`, `defaultDarkGridColor`, `defaultDarkPageBackgroundColor`, `defaultEdgeLength`, `defaultEdgeStyle`, `defaultFileType`, `defaultFoldingEnabled`, `defaultFonts`, `defaultGridColor`, `defaultGridEnabled`, `defaultGridSize`, `defaultLanguages`, `defaultLibraries`, `defaultPageBackgroundColor`, `defaultPageVisible`, `defaultTextStyle`, `defaultTransparentGroups`, `defaultVertexStyle`, `desktopAutoSync`, `disableVersioning`, `draftDialog`
-- **E**: `editDataDialog`, `editDiagramDialog`, `editShapeDialog`, `editStyleDialog`, `embedDialog`, `embedSvgFonts`, `emptyDiagramXml`, `emptyLibraryXml`, `enableAi`, `enableAiClipboard`, `enableAnimations`, `enableAugmentedSvg`, `enableChatGpt`, `enableCssDarkMode`, `enableCustomGitLabUrl`, `enableCustomLibraries`, `enableDistanceGuides`, `enabledLibraries`, `enabledTemplateSections`, `enableExportUrl`, `enableFormatHints`, `enableInlineToolbar`, `enableLastExport`, `enableLayoutPicker`, `enableLightDarkColors`, `enableLocalFonts`, `enableModernLightbox`, `enableNativeClipboard`, `enableOmnibox`, `enablePositionGuides`, `enableShapeInlineToolbar`, `enableShareMenu`, `enableSizeGuides`, `enableTidy`, `enableWindowDocking`, `expandLibraries`, `expandPatternsForPrint`, `experimentalHtmlInCanvasExport`, `exportDialog`
-- **F**: `fastRendering`, `fitDiagramOnLoad`, `fitDiagramOnPage`, `foldingIconSize`, `fontCss`, `fontDialog`, `forceExplore`, `forceSimpleViewer`, `foreignObjectImages`, `fromTextDialog`
-- **G**: `gemini`, `geminiApiKey`, `generatePanel`, `generateSVGs`, `geometryDialog`, `globalVars`, `gpt`, `gptApiKey`, `gptUrl`, `gridSteps`
+- **E**: `editDataDialog`, `editDiagramDialog`, `editShapeDialog`, `editStyleDialog`, `embedDialog`, `embedSvgFonts`, `emptyDiagramXml`, `emptyLibraryXml`, `enableAi`, `enableAiClipboard`, `enableAnimations`, `enableChatGpt`, `enableCssDarkMode`, `enableCustomGitLabUrl`, `enableCustomLibraries`, `enableDistanceGuides`, `enabledLibraries`, `enabledTemplateSections`, `enableExportUrl`, `enableFormatHints`, `enableInlineToolbar`, `enableLastExport`, `enableLayoutPicker`, `enableLightDarkColors`, `enableLocalFonts`, `enableModernLightbox`, `enableNativeClipboard`, `enableOmnibox`, `enablePositionGuides`, `enableShapeInlineToolbar`, `enableShareMenu`, `enableSizeGuides`, `enableTidy`, `enableWindowDocking`, `expandLibraries`, `expandPatternsForPrint`, `experimentalHtmlInCanvasExport`, `exportDialog`
+- **F**: `fastRendering`, `fitDiagramOnLoad`, `fitDiagramOnPage`, `foldingIconSize`, `fontCss`, `fontDialog`, `forceExplore`, `forceSimpleViewer`, `foreignObjectImages`, `fromTextDialog`, `fusionCallouts`, `fusionPhoneLayout`
+- **G**: `gemini`, `geminiApiKey`, `generatePanel`, `generateSVGs`, `geometryDialog`, `globalVars`, `gpt`, `gptApiKey`, `gptUrl`, `gridSteps`, `gridType`
 - **H**: `hideMenuItems`, `hideMenus`, `hiResPreview`, `homeDialog`
 - **I**: `imageDialog`, `includeDiagram`, `inlineExtIcons`, `inplaceEdits`, `insertAnimations`, `interactiveRubberband`, `intersectionSelect`
 - **K**: `keyboardShortcuts`
 - **L**: `languageDialog`, `layersPanel`, `layoutDialogs`, `layoutSettingsDialog`, `libraries`, `librariesButton`, `libraryDialog`, `lightColor`, `lightColorVar`, `linkDialog`, `lockdown`
-- **M**: `markupDialog`, `mathOutputSize`, `maxImageBytes`, `maxImageSize`, `mermaid`, `mermaidDialog`, `moreShapesDialog`, `multiSelectionHandles`
+- **M**: `markupDialog`, `mathOutputSize`, `maxImageBytes`, `maxImageSize`, `mermaid`, `mermaidDialog`, `messageDialogs`, `moreShapesDialog`, `multiSelectionHandles`
 - **N**: `namedThemes`, `newDialog`, `noAutoFocus`, `noResizers`
-- **O**: `oneDriveInlinePicker`, `optimizeHtmlLabels`, `outlineDialog`, `override`
-- **P**: `pageFormat`, `pageOverview`, `pageSetupDialog`, `panelResize`, `passiveScroll`, `passThroughKeys`, `pasteAtMousePointer`, `plantUmlDialog`, `pluginsDialog`, `polygonDialog`, `preserveViewState`, `presetColors`, `printPreview`, `propertiesDialog`, `publishLinkDialog`
+- **O**: `oneDriveInlinePicker`, `openDialog`, `optimizeHtmlLabels`, `outlineDialog`, `override`
+- **P**: `pageFormat`, `pageOverview`, `pageSetupDialog`, `panelResize`, `passiveScroll`, `passThroughKeys`, `pasteAtMousePointer`, `penDrawing`, `plantUmlDialog`, `pluginsDialog`, `polygonDialog`, `preserveViewState`, `presetColors`, `printPreview`, `propertiesDialog`, `publishLinkDialog`
 - **R**: `removeImageMetadata`, `renameDialog`, `replaceSvgDataUris`, `resources`, `restoreVisibleWindows`, `restrictExport`, `revisionDialog`, `rulerDarkFontColor`, `rulerFontColor`, `rulerFontSize`
-- **S**: `saveDialog`, `selectParentLayer`, `settingsDialog`, `shadowBlur`, `shadowColor`, `shadowOffsetX`, `shadowOffsetY`, `shadowOpacity`, `shapePicker`, `shapePickerSearch`, `shareCursorPosition`, `shiftArrowSelect`, `shortcutsDialog`, `shortMenus`, `showConnectHandle`, `showLinkIcons`, `showNoteIcons`, `showRemoteCursors`, `showSplashOnStart`, `showTooltipIcons`, `sidebarTitles`, `sidebarTitleSize`, `sidebarWidth`, `simpleLabels`, `simpleViewer`, `smallHelpers`, `springMove`, `sqlDialog`, `startScreen`, `stopEditingOnEnter`, `styleRulesDialog`, `styles`, `suppressNewWindows`, `swimlaneSelectionEnabled`, `systemColors`
-- **T**: `tagsPanel`, `templateFile`, `textOutlinePanel`, `textOutlineWindow`, `thumbHeight`, `thumbWidth`, `tooltipFontSize`, `tooltipMaxWidth`, `touchSupport`, `translateDiagrams`
+- **S**: `saveDialog`, `selectParentLayer`, `settingsDialog`, `shadowBlur`, `shadowColor`, `shadowOffsetX`, `shadowOffsetY`, `shadowOpacity`, `shapePicker`, `shapePickerSearch`, `shareCursorPosition`, `shiftArrowSelect`, `shortcutsDialog`, `shortMenus`, `showCommentIcons`, `showConnectHandle`, `showLinkIcons`, `showNoteIcons`, `showRemoteCursors`, `showSplashOnStart`, `showTooltipIcons`, `sidebarTitles`, `sidebarTitleSize`, `sidebarWidth`, `simpleLabels`, `simpleViewer`, `smallHelpers`, `sourceDialog`, `springMove`, `sqlDialog`, `startScreen`, `stopEditingOnEnter`, `storagePickers`, `styleRulesDialog`, `styles`, `suppressNewWindows`, `swimlaneSelectionEnabled`, `systemColors`
+- **T**: `tagsPanel`, `templateFile`, `textareaDialogs`, `textOutlinePanel`, `textOutlineWindow`, `thumbHeight`, `thumbWidth`, `tooltipFontSize`, `tooltipMaxWidth`, `touchSupport`, `translateDiagrams`
 - **U**: `ui`, `undoToast`, `updateDefaultStyle`, `usedShapes`, `usedShapesMax`, `useInternalClipboard`
 - **V**: `version`, `viewerCanExceedPageWidth`, `viewerTimeout`
 - **Z**: `zoomFactor`, `zoomWheel`

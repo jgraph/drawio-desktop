@@ -1,6 +1,6 @@
 {
   "name": "draw.io",
-  "version": "32.8.8",
+  "version": "33.0.6",
   "description": "draw.io desktop",
   "exports": "./src/main/electron.js",
   "type": "module",

@@ -15,9 +15,18 @@ const editCommands = {
 	selectAll: {action: 'selectAll:', accelerator: 'Command+A'}
 };
 
+// Settings in the application menu, as macOS apps have it, runs the Settings of
+// the theme (Fusion's), which leaves the editor's menu it is in, or else the
+// editor's Configuration. The page leaves Command+, to the menu bar, it is only
+// subscript while a label is edited
+const settingsId = 'settings';
+const settingsAccelerator = 'Command+,';
+const themeSettingsKey = 'simpleSettings';
+
 // Shortcuts of other items in the menu bar, an item of the editor must not take
-// them
-const reservedAccelerators = ['Command+Q', 'Command+W', 'Command+H', 'Command+Alt+H'].concat(
+// them: Quit, Close, Hide, Hide Others, Full Screen, Settings and the Edit commands
+const reservedAccelerators = ['Command+Q', 'Command+W', 'Command+H', 'Command+Alt+H',
+	'Command+Control+F', settingsAccelerator].concat(
 	Object.values(editCommands).map(command => command.accelerator));
 
 // Time for a busy page to leave a shortcut to the menu bar, or to answer
@@ -85,8 +94,9 @@ export function getEditCommand(menuKey, key)
 // Returns a copy of the items without separators at the start, at the end or next
 // to each other. Throws an error for items that are not valid. A message can contain
 // an object more than once, which can be a cycle, so that objects and IDs that are
-// not unique are not valid. Quit is in the application menu on macOS
-function readItems(items, seen)
+// not unique are not valid. Quit is in the application menu on macOS, and so is
+// the Settings of the theme, which goes into moved.settings
+function readItems(items, seen, moved)
 {
 	if (!Array.isArray(items)) throw new Error('Not an array');
 
@@ -120,7 +130,7 @@ function readItems(items, seen)
 
 		if (item.items != null)
 		{
-			copy.items = readItems(item.items, seen);
+			copy.items = readItems(item.items, seen, moved);
 		}
 		else
 		{
@@ -134,6 +144,12 @@ function readItems(items, seen)
 			// Items that are not checkable have no mark and no state
 			copy.checkable = item.toggle === true || item.checked === true;
 			copy.checked = item.checked === true;
+
+			if (copy.key === themeSettingsKey)
+			{
+				moved.settings ??= copy;
+				continue;
+			}
 		}
 
 		if (separator)
@@ -153,10 +169,11 @@ function readItems(items, seen)
 export function readMenus(data)
 {
 	let menus = [];
+	const moved = {settings: null};
 
 	try
 	{
-		menus = readItems(data.menus, new Set());
+		menus = readItems(data.menus, new Set(), moved);
 	}
 	catch (e)
 	{
@@ -164,7 +181,7 @@ export function readMenus(data)
 	}
 
 	return menus.length > 0 && menus.every(menu => menu.items != null) ?
-		{menus: menus, blocked: data.blocked === true} : null;
+		{menus: menus, settings: moved.settings, blocked: data.blocked === true} : null;
 }
 
 // Describes everything that needs a new menu if it changes. The enabled and
@@ -173,6 +190,35 @@ export function getStructure(menus)
 {
 	return JSON.stringify(menus, (key, value) =>
 		key === 'enabled' || key === 'checked' ? undefined : value);
+}
+
+// Returns {item, menuKey} of the item that Settings runs, null if the window has none
+function findSettings(entry)
+{
+	return entry.settings != null ? {item: entry.settings, menuKey: themeSettingsKey} :
+		findConfiguration(entry.menus, null);
+}
+
+// Returns {item, menuKey} of the editor's Configuration, null if the menus have none
+function findConfiguration(items, menuKey)
+{
+	for (const item of items)
+	{
+		if (item.separator) continue;
+
+		if (item.items != null)
+		{
+			const found = findConfiguration(item.items, getMenuKey(item, menuKey));
+
+			if (found != null) return found;
+		}
+		else if (menuKey != null && item.key === 'configuration')
+		{
+			return {item: item, menuKey: menuKey};
+		}
+	}
+
+	return null;
 }
 
 // Does not collide with the ids of the items in the application menu
@@ -209,24 +255,30 @@ export default class AppMenu
 		this.shownStructure = null;
 		// id -> {menuItem, item} of the items in the menu bar
 		this.shownItems = new Map();
+		// The Settings item in the menu bar
+		this.settingsItem = null;
 		this.getAppMenu = null;
 		this.defaultMenus = null;
+		this.windowMenu = null;
 	}
 
-	// Shows the menu bar. getAppMenu returns the template of the application
-	// menu, called each time the menu bar is built as its items have a state.
-	// defaultMenus are the File and Edit menus of windows that sent no menus
-	start(getAppMenu, defaultMenus)
+	// Shows the menu bar. getAppMenu(settings) returns the template of the
+	// application menu with the given Settings item, called each time the menu bar
+	// is built as its items have a state. defaultMenus are the File and Edit menus
+	// of windows that sent no menus. windowMenu is the Window menu, before Help
+	start(getAppMenu, defaultMenus, windowMenu)
 	{
 		this.getAppMenu = getAppMenu;
 		this.defaultMenus = defaultMenus;
+		this.windowMenu = windowMenu ?? null;
 		this.show();
 	}
 
 	// Only registered windows can have menus
 	register(owner)
 	{
-		this.owners.set(owner, {menus: null, structure: null, blocked: false, sheet: false});
+		this.owners.set(owner, {menus: null, settings: null, structure: null, blocked: false,
+			sheet: false});
 	}
 
 	unregister(owner)
@@ -262,6 +314,7 @@ export default class AppMenu
 			const read = readMenus(data);
 
 			entry.menus = read != null ? read.menus : null;
+			entry.settings = read != null ? read.settings : null;
 			entry.blocked = read != null && read.blocked;
 			entry.structure = read != null ? getStructure(read.menus) : null;
 			this.ownerChanged(owner);
@@ -308,6 +361,11 @@ export default class AppMenu
 		else if (entry != null)
 		{
 			this.updateItems(entry.menus, entry, null);
+
+			if (this.settingsItem != null)
+			{
+				this.settingsItem.enabled = this.isSettingsEnabled(entry);
+			}
 		}
 	}
 
@@ -316,8 +374,8 @@ export default class AppMenu
 		if (this.getAppMenu == null) return;
 
 		const entry = this.getEntry();
-		const menu = this.menu.buildFromTemplate([this.getAppMenu()].concat(
-			entry != null ? this.createTemplate(entry) : this.defaultMenus));
+		const menu = this.menu.buildFromTemplate([this.getAppMenu(this.createSettings(entry))].concat(
+			entry != null ? this.createTemplate(entry) : this.defaultMenus.concat(this.windowMenu ?? [])));
 
 		// Not for shortcuts, so that an item of an open menu is always a choice
 		menu.on('menu-will-show', () => this.presses = []);
@@ -325,6 +383,8 @@ export default class AppMenu
 		this.menu.setApplicationMenu(menu);
 		this.shownStructure = entry != null ? entry.structure : null;
 		this.shownItems.clear();
+		this.settingsItem = menu.items[0].submenu.items.find(
+			menuItem => menuItem.id === settingsId) ?? null;
 
 		if (entry != null)
 		{
@@ -384,19 +444,65 @@ export default class AppMenu
 			(item.enabled && (item.items != null || (!entry.blocked && !entry.sheet)));
 	}
 
+	isSettingsEnabled(entry)
+	{
+		const settings = entry != null ? findSettings(entry) : null;
+
+		return settings != null && this.isItemEnabled(settings.item, entry, settings.menuKey);
+	}
+
+	createSettings(entry)
+	{
+		return {
+			id: settingsId,
+			label: 'Settings…',
+			accelerator: settingsAccelerator,
+			enabled: this.isSettingsEnabled(entry),
+			click: (menuItem, window, event) => this.clickSettings(event)
+		};
+	}
+
+	// Runs the Settings or Configuration of the window whose menus are shown,
+	// also for Command+, which the page has left
+	clickSettings(event)
+	{
+		const entry = this.getEntry();
+		const owner = this.current;
+		const left = event != null && event.triggeredByAccelerator === true &&
+			this.takePress(settingsAccelerator);
+
+		if (entry != null && !entry.sheet && this.isSettingsEnabled(entry) &&
+			(left || !this.isByShortcut(settingsAccelerator, event, owner)))
+		{
+			this.runItem(owner, findSettings(entry).item.id, null);
+		}
+	}
+
 	createTemplate(entry)
 	{
 		const template = entry.menus.map(item =>
 		{
 			const result = this.createItem(item, entry, null);
 
+			// Close closes the window with Command+W, which asks to save the
+			// diagram, where the editor's would load an empty diagram in it.
+			// Full Screen is that of the window, as the green button. It is not
+			// the role, as macOS 26 shows an item of its own next to the role's
 			if (item.key === 'file')
 			{
-				result.submenu.push({type: 'separator'}, {role: 'close'});
+				this.addNativeItem(result.submenu, item.items, 'close', {role: 'close'});
 			}
 			else if (item.key === 'edit')
 			{
 				this.addEditItems(result.submenu, item.items);
+			}
+			else if (item.key === 'view')
+			{
+				this.addNativeItem(result.submenu, item.items, 'fullscreen', {
+					label: 'Full Screen',
+					accelerator: 'Control+Command+F',
+					click: (menuItem, window) => window?.setFullScreen(!window.isFullScreen())
+				});
 			}
 
 			return result;
@@ -411,7 +517,41 @@ export default class AppMenu
 			}
 		});
 
+		if (this.windowMenu != null)
+		{
+			const help = template.findIndex(menu => menu.role === 'help');
+			template.splice(help >= 0 ? help : template.length, 0, this.windowMenu);
+		}
+
 		return template;
+	}
+
+	// Puts a native item in the place of the editor's item with the key, with its
+	// label, or at the end of the menu if the editor has none. Its shortcut and
+	// state are those of macOS
+	addNativeItem(submenu, items, key, item)
+	{
+		const index = items.findIndex(entry => entry.key === key && entry.items == null);
+
+		if (index >= 0)
+		{
+			submenu[index] = Object.assign({}, item, {label: submenu[index].label});
+		}
+		else
+		{
+			this.addLast(submenu, item);
+		}
+	}
+
+	// Adds an item in a section of its own at the end of a menu
+	addLast(submenu, item)
+	{
+		if (submenu.length > 0)
+		{
+			submenu.push({type: 'separator'});
+		}
+
+		submenu.push(item);
 	}
 
 	// Adds what text fields need and the editor does not have. Shortcuts of
@@ -510,9 +650,25 @@ export default class AppMenu
 			return false;
 		}
 
+		if (this.takePress(accelerator))
+		{
+			return true;
+		}
+
+		// Without a page that has the key, the event is the one of the key. The
+		// developer tools do not report theirs
+		const focused = this.getFocused();
+
+		return focused == null ? event.metaKey === true : focused !== owner;
+	}
+
+	// Returns true if the page has left a recent key press of the accelerator to
+	// the menu bar and removes it with those before it, which the page has left
+	// in their order
+	takePress(accelerator)
+	{
 		this.removeOld();
 
-		// The page leaves its keys in their order
 		const id = getAcceleratorId(accelerator);
 		const index = this.presses.findIndex(press => press.id === id);
 
@@ -523,11 +679,7 @@ export default class AppMenu
 			return true;
 		}
 
-		// Without a page that has the key, the event is the one of the key. The
-		// developer tools do not report theirs
-		const focused = this.getFocused();
-
-		return focused == null ? event.metaKey === true : focused !== owner;
+		return false;
 	}
 
 	click(id, command, accelerator, menuItem, event)
