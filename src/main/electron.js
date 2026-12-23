@@ -5,19 +5,19 @@ import path from 'path';
 import url from 'url';
 import {Menu as menu, shell, dialog, session, screen, webContents, ClipboardItem, 
 		clipboard, nativeImage, nativeTheme, ipcMain, app, BrowserWindow} from 'electron';
-import crc from 'crc';
 import zlib from 'zlib';
 import log from'electron-log';
 import { parseDrawioArgs, formatHelp, getSvgExportArgs, validFormatRegExp as validFormatRegExpImport } from './args.js';
 import { parseLastWinSize, placeWindowOnDisplays } from './window-bounds.js';
 import { getUpdateChannel } from './update-channel.js';
 import { getUpdateMode, getReleaseUrl } from './update-mode.js';
-import { listExportFiles, lexists, openExportFile } from './export-files.js';
+import { listExportFiles, getExportFileName, getUnusedFileName, openExportFile } from './export-files.js';
 import { getExportTitle } from './export-title.js';
 import { getSystem32Path } from './system-path.js';
 import { writeBackupFile } from './backup-file.js';
 import { getPrintOptions } from './print-options.js';
 import { readPngXml } from './png-xml.js';
+import { writePngWithText as writePngText } from './png-text.js';
 import { readPdfXml } from './pdf-xml.js';
 import { buildHtmlExport } from './html-export.js';
 import { requestExport } from './export-request.js';
@@ -31,30 +31,31 @@ import { getNativeForms, onceForEachPath, moveToNewest, getNewestPaths } from '.
 import { createMissingArgPaths } from './missing-arg-paths.js';
 import { resolveArgPaths, getSecondInstanceFile } from './arg-paths.js';
 import { getUrlParams, getUrlParamsFiles } from './url-params.js';
-import AppMenu from './app-menu.js';
+import AppMenu, { zoomContents } from './app-menu.js';
 import elecUpPkg from 'electron-updater';
 const {autoUpdater} = elecUpPkg;
 import {PDFDocument, PDFHexString, PDFName} from '@cantoo/pdf-lib';
-import Store from 'electron-store';
+import SettingsStore from './settings-store.js';
 import ProgressBar from './progress-bar.js';
-import contextMenu from 'electron-context-menu';
+import { attachContextMenus } from './context-menu.js';
 import {spawn, execFile, execFileSync} from 'child_process';
 import {disableUpdate as disUpPkg} from './disableUpdate.js';
 
-// electron-store's when-exit hooks SIGTRAP. A V8 fatal error ends in a trap
-// instruction, and on arm64 the handler returns to that same instruction, so
-// the process spins forever instead of crashing
+// No SIGTRAP listener: a V8 fatal error ends in a trap instruction, and on arm64
+// a handler returns to that same instruction, so the process spins forever
+// instead of crashing. Removes any a dependency added on import, as when-exit
+// did through electron-store
 process.removeAllListeners('SIGTRAP');
 
 let store;
 
 try
 {
-	store = new Store();
+	store = new SettingsStore(path.join(app.getPath('userData'), 'config.json'));
 }
 catch (e)
 {
-	console.error('Failed to initialize electron-store:', e);
+	console.error('Failed to read the settings:', e);
 	store = null;
 }
 
@@ -239,17 +240,8 @@ if (process.argv.indexOf('--disable-acceleration') !== -1)
 	app.disableHardwareAcceleration();
 }
 
-// Configure context menu for text fields
-contextMenu({
-	showCopyImage: true,
-	showSaveImage: true,
-	showSaveImageAs: true,
-	showLookUpSelection: false,
-	showSearchWithGoogle: false,
-	showCopyLink: false,
-	showSelectAll: true,
-	showPasteAndMatchStyle: true
-});
+// Menu of a right click in text fields, selected text and images
+attachContextMenus({app, Menu: menu}, !app.isPackaged || process.env.DRAWIO_ENV === 'dev');
 
 const __DEV__ = process.env.DRAWIO_ENV === 'dev'
 		
@@ -291,7 +283,7 @@ const appBaseDir = getAppBaseDir(__dirname, process.platform);
 // IPC handlers that pass validateSender. Symlinks are resolved before insertion so
 // the realpath of a blessed path is what's actually authorised.
 //
-// Persisted across sessions via electron-store so drawio's "Open Recent" (which
+// Persisted across sessions in the settings store so drawio's "Open Recent" (which
 // fakes an args-obj entirely in the renderer) still works — recent files are
 // only added to the menu after a successful open via trusted UI, so a path in
 // the persisted set is one we previously authorised.
@@ -680,8 +672,11 @@ var queryObj = getUrlParams({
 		'mode': 'device',
 		'export': 'https://convert.diagrams.net/node/export',
 		// Makes the editor send its menus for the menu bar (appMenu=0 in
-		// urlParams.json keeps them in the window only)
-		...(isMac ? {'appMenu': 1} : {})
+		// urlParams.json keeps them in the window only). appMenuLayout offers
+		// the layout of macOS, which the web app asks for in its menus: the
+		// menu bar has About, the update check and the window zoom, so Help
+		// leaves them out. An older web app ignores it and keeps them
+		...(isMac ? {'appMenu': 1, 'appMenuLayout': 'mac'} : {})
 	},
 	state: {
 		'disableUpdate': updateMode == 'off'? 1 : 0,
@@ -1584,6 +1579,14 @@ app.whenReady().then(() =>
 							
 							function startExport()
 							{
+								var outFileName = getExportFileName(curFile, format, options.output,
+									outType != null && outType.isDir);
+
+								// Title of a PDF. Without one Chromium uses the name of the export
+								// page, export3.html [jgraph/drawio-desktop#2642]
+								expArgs.filename = path.basename(options.check ?
+									getUnusedFileName(outFileName) : outFileName);
+
 								var replied = false;
 								var mockEvent = {
 									reply: function(msg, data)
@@ -1602,42 +1605,12 @@ app.whenReady().then(() =>
 												}
 												else
 												{
-													var outFileName = null;
-
-													if (outType != null)
-													{
-														if (outType.isDir)
-														{
-															outFileName = path.join(options.output, path.basename(curFile,
-																path.extname(curFile))) + '.' + format;
-														}
-														else
-														{
-															outFileName = options.output;
-														}
-													}
-													else
-													{
-														// Output goes next to the input file, whether
-														// passed explicitly or found by a folder scan
-														outFileName = path.join(path.dirname(curFile), path.basename(curFile,
-															path.extname(curFile))) + '.' + format;
-													}
-
 													try
 													{
-														var counter = 0;
-														var realFileName = outFileName;
-
-														if (options.check)
-														{
-															while (lexists(realFileName))
-															{
-																counter++;
-																realFileName = path.join(path.dirname(outFileName), path.basename(outFileName,
-																	path.extname(outFileName))) + '-' + counter + path.extname(outFileName);
-															}
-														}
+														// Not the name made up for the title: a file of that name
+														// may have been written while this one was exported
+														var realFileName = options.check ?
+															getUnusedFileName(outFileName) : outFileName;
 
 														// A typed -o file name is used as given, but names made up
 														// from the input name are never written through a symbolic
@@ -1991,87 +1964,55 @@ app.whenReady().then(() =>
 
 	ipcMain.on('toggleFullscreen', toggleFullscreen);
 
-	var zoomSteps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1,
-		1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
-
-	// Zooms to the next zoom step
-	function zoomInFn()
+	// Zooms the window that sent the message to the next zoom step (1), the
+	// previous one (-1) or to actual size (0). Not the first window, which
+	// may be closed: its webContents threw in the main process
+	function zoomSender(e, direction)
 	{
-		var zoomFactor = win.webContents.zoomFactor;
-		var newZoomFactor = zoomSteps[zoomSteps.length - 1];
+		if (!validateSender(e.senderFrame)) return null;
 
-		for (var i = 0; i < zoomSteps.length; i++)
-		{
-			if (zoomSteps[i] - zoomFactor > 0.01)
-			{
-				newZoomFactor = zoomSteps[i];
-				break;
-			}
-		}
-
-		win.webContents.zoomFactor = newZoomFactor;
-	};
-
-	// Zooms to the previous zoom step
-	function zoomOutFn()
-	{
-		var zoomFactor = win.webContents.zoomFactor;
-		var newZoomFactor = zoomSteps[0];
-
-		for (var i = zoomSteps.length - 1; i >= 0; i--)
-		{
-			if (zoomSteps[i] - zoomFactor < -0.01)
-			{
-				newZoomFactor = zoomSteps[i];
-				break;
-			}
-		}
-
-		win.webContents.zoomFactor = newZoomFactor;
-	};
-
-	// Resets the zoom factor
-	function resetZoomFn()
-	{
-		win.webContents.zoomFactor = 1;
+		zoomContents(e.sender, direction);
 	};
 
 	// The menu bar is built again when the editor's menus change, so the states
 	// of its items are read each time
-	function getUpdateItems()
+	function getUpdateItems(labels)
 	{
 		return [{
 			id: 'checkForUpdates',
-			label: 'Check for Updates…',
+			label: labels.checkForUpdates,
 			visible: updateState.status != 'downloaded',
 			click: () => checkForUpdatesFn()
 		}, {
 			id: 'restartToUpdate',
-			label: 'Restart to Update',
+			label: labels.restartToUpdate,
 			visible: updateState.status == 'downloaded',
 			click: () => restartToUpdate()
 		}, {
 			id: 'autoCheckForUpdates',
-			label: 'Check for Updates Automatically',
+			label: labels.autoUpdate,
 			type: 'checkbox',
 			checked: isAutoUpdateEnabled(),
 			enabled: !isEnforced(companyConfig, 'autoUpdate'),
 			click: (menuItem) => setAutoUpdateEnabled(menuItem.checked)
 		}, {
-			label: 'Set Update Check Interval…',
+			label: labels.updateInterval,
 			click: setUpdateIntervalFn
 		}];
 	}
 
-	function setUpdateIntervalFn()
+	// Asks in a sheet of the window the menu bar was used in (Electron gives the
+	// focused one). Not the first window: the sheet went to it while it was
+	// open, and once it was closed the question was a free alert that held the
+	// main process until answered
+	function setUpdateIntervalFn(menuItem, window)
 	{
 		const hours = [24, 48, 72, 168];
 		const currentHours = store?.get('updateCheckIntervalHours') ?? DEFAULT_UPDATE_CHECK_HOURS;
 		const buttons = hours.map(h => h === 168 ? '1 week' : `${h} hours`);
 		buttons.push('Cancel');
 
-		dialog.showMessageBox(win,
-		{
+		const options = {
 			type: 'question',
 			title: 'Update Check Interval',
 			message: 'How often should draw.io check for updates?',
@@ -2079,7 +2020,10 @@ app.whenReady().then(() =>
 			buttons: buttons,
 			defaultId: hours.indexOf(currentHours) >= 0 ? hours.indexOf(currentHours) : hours.indexOf(DEFAULT_UPDATE_CHECK_HOURS),
 			cancelId: buttons.length - 1
-		}).then(result =>
+		};
+
+		(window != null && !window.isDestroyed() ? dialog.showMessageBox(window, options) :
+			dialog.showMessageBox(options)).then(result =>
 		{
 			if (result.response < hours.length && store != null)
 			{
@@ -2113,9 +2057,9 @@ app.whenReady().then(() =>
 		setAutoUpdateEnabled(!isAutoUpdateEnabled());
 	});
 
-	ipcMain.on('zoomIn', zoomInFn);
-	ipcMain.on('zoomOut', zoomOutFn);
-	ipcMain.on('resetZoom', resetZoomFn);
+	ipcMain.on('zoomIn', (e) => zoomSender(e, 1));
+	ipcMain.on('zoomOut', (e) => zoomSender(e, -1));
+	ipcMain.on('resetZoom', (e) => zoomSender(e, 0));
 
 	if (appMenu != null)
 	{
@@ -2126,55 +2070,55 @@ app.whenReady().then(() =>
 			version: ''
 		});
 
-		appMenu.start((settings) => ({
+		appMenu.start((settings, labels) => ({
 			label: app.name,
 			submenu: [
-				{ role: 'about' },
-				...(updateMode != 'off' ? [{ type: 'separator' }].concat(getUpdateItems()) : []),
+				{ role: 'about', label: labels.about },
+				...(updateMode != 'off' ? [{ type: 'separator' }].concat(getUpdateItems(labels)) : []),
 				{ type: 'separator' },
 				settings,
 				{ type: 'separator' },
-				{ role: 'services' },
+				{ role: 'services', label: labels.services },
 				{ type: 'separator' },
-				{ role: 'hide' },
-				{ role: 'hideothers' },
-				{ role: 'unhide' },
+				{ role: 'hide', label: labels.hide },
+				{ role: 'hideothers', label: labels.hideOthers },
+				{ role: 'unhide', label: labels.showAll },
 				{ type: 'separator' },
-				{ role: 'quit' }
+				{ role: 'quit', label: labels.quit }
 			]
-		}), [{
+		}), (labels) => [{
 			id: 'file',
-			label: 'File',
+			label: labels.file,
 			submenu: [
-				{ role: 'close' }
+				{ role: 'close', label: labels.close }
 			]
 		}, {
 			id: 'edit',
-			label: 'Edit',
+			label: labels.edit,
 			submenu: [
-				{ role: 'undo' },
-				{ role: 'redo' },
+				{ role: 'undo', label: labels.undo },
+				{ role: 'redo', label: labels.redo },
 				{ type: 'separator' },
-				{ role: 'cut' },
-				{ role: 'copy' },
-				{ role: 'paste' },
-				{ role: 'pasteAndMatchStyle' },
-				{ role: 'selectAll' }
+				{ role: 'cut', label: labels.cut },
+				{ role: 'copy', label: labels.copy },
+				{ role: 'paste', label: labels.paste },
+				{ role: 'pasteAndMatchStyle', label: labels.pasteAndMatchStyle },
+				{ role: 'selectAll', label: labels.selectAll }
 			]
-		}], {
-			label: 'Window',
+		}], (labels) => ({
+			label: labels.window,
 			role: 'window',
 			submenu: [
 				// Without Command+M, which is Edit Data in the editor
 				{
-					label: 'Minimize',
+					label: labels.minimize,
 					click: (menuItem, focused) => focused?.minimize()
 				},
-				{ role: 'zoom' },
+				{ role: 'zoom', label: labels.zoom },
 				{ type: 'separator' },
-				{ role: 'front' }
+				{ role: 'front', label: labels.front }
 			]
-		});
+		}), app.getLocale());
 	}
 	else //hide  menubar in win/linux
 	{
@@ -2710,134 +2654,14 @@ autoUpdater.on('update-available', safeUpdaterListener('update-available', (info
 
 //Pdf export
 const PIXELS_PER_INCH = 100.117		// Usually it is 100 pixels per inch but this give better results
-const PNG_CHUNK_IDAT = 1229209940;
 const LARGE_IMAGE_AREA = 30000000;
 
-//NOTE: Key length must not be longer than 79 bytes (not checked)
+// Logs the error, as the capturePage callback that calls it has no catch
 function writePngWithText(origBuff, key, text, compressed, base64encoded)
 {
-	var isDpi = key == 'dpi';
-	var inOffset = 0;
-	var outOffset = 0;
-	var data = text;
-	var dataLen = isDpi? 9 : key.length + data.length + 1; //we add 1 zeros with non-compressed data, for pHYs it's 2 of 4-byte-int + 1 byte
-
-	//prepare compressed data to get its size
-	if (compressed)
-	{
-		// PNG zTXt requires an RFC 1950 zlib datastream, not raw deflate
-		// [jgraph/drawio-desktop#2425]
-		data = zlib.deflateSync(encodeURIComponent(text));
-		dataLen = key.length + data.length + 2; //we add 2 zeros with compressed data
-	}
-
-	// 12 = chunk framing overhead: length(4) + type(4) + CRC(4)
-	var outBuff = Buffer.allocUnsafe(origBuff.length + dataLen + 12);
-	
 	try
 	{
-		var magic1 = origBuff.readUInt32BE(inOffset);
-		inOffset += 4;
-		var magic2 = origBuff.readUInt32BE(inOffset);
-		inOffset += 4;
-		
-		if (magic1 != 0x89504e47 && magic2 != 0x0d0a1a0a)
-		{
-			throw new Error("PNGImageDecoder0");
-		}
-		
-		outBuff.writeUInt32BE(magic1, outOffset);
-		outOffset += 4;
-		outBuff.writeUInt32BE(magic2, outOffset);
-		outOffset += 4;
-	}
-	catch (e)
-	{
-		log.error(e.message, {stack: e.stack});
-		throw new Error("PNGImageDecoder1");
-	}
-
-	try
-	{
-		while (inOffset < origBuff.length)
-		{
-			var length = origBuff.readInt32BE(inOffset);
-			inOffset += 4;
-			var type = origBuff.readInt32BE(inOffset)
-			inOffset += 4;
-
-			if (type == PNG_CHUNK_IDAT)
-			{
-				// Insert zTXt chunk before IDAT chunk
-				outBuff.writeInt32BE(dataLen, outOffset);
-				outOffset += 4;
-
-				var typeSignature = isDpi? 'pHYs' : (compressed ? "zTXt" : "tEXt");
-				outBuff.write(typeSignature, outOffset);
-
-				// CRC covers chunk type + chunk data — start of range is the type field
-				var crcStart = outOffset;
-				outOffset += 4;
-
-				if (isDpi)
-				{
-					var dpm = Math.round(parseInt(text) / 0.0254) || 3937; //One inch is equal to exactly 0.0254 meters. 3937 is 100dpi
-
-					outBuff.writeInt32BE(dpm, outOffset);
-					outBuff.writeInt32BE(dpm, outOffset + 4);
-					outBuff.writeInt8(1, outOffset + 8);
-					outOffset += 9;
-				}
-				else
-				{
-					outBuff.write(key, outOffset);
-					outOffset += key.length;
-					outBuff.writeInt8(0, outOffset);
-					outOffset ++;
-
-					if (compressed)
-					{
-						outBuff.writeInt8(0, outOffset);
-						outOffset ++;
-						data.copy(outBuff, outOffset);
-					}
-					else
-					{
-						outBuff.write(data, outOffset);
-					}
-
-					outOffset += data.length;
-				}
-
-				var crcVal = 0xffffffff;
-				crcVal = crc.crcjam(outBuff.subarray(crcStart, outOffset), crcVal);
-
-				// CRC
-				outBuff.writeInt32BE(crcVal ^ 0xffffffff, outOffset);
-				outOffset += 4;
-
-				// Writes the IDAT chunk after the zTXt
-				outBuff.writeInt32BE(length, outOffset);
-				outOffset += 4;
-				outBuff.writeInt32BE(type, outOffset);
-				outOffset += 4;
-
-				origBuff.copy(outBuff, outOffset, inOffset);
-
-				// Encodes the buffer using base64 if requested
-				return base64encoded? outBuff.toString('base64') : outBuff;
-			}
-
-			outBuff.writeInt32BE(length, outOffset);
-			outOffset += 4;
-			outBuff.writeInt32BE(type, outOffset);
-			outOffset += 4;
-
-			origBuff.copy(outBuff, outOffset, inOffset, inOffset + length + 4);// +4 to move past the crc
-			
-			inOffset += length + 4;
-			outOffset += length + 4;
-		}
+		return writePngText(origBuff, key, text, compressed, base64encoded);
 	}
 	catch (e)
 	{

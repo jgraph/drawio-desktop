@@ -3,6 +3,7 @@
 // they change, the menu bar shows those of the focused window, and a click goes
 // back to the window that sent the item.
 // No Electron imports, Menu is injected, so it is unit testable.
+import { getMenuLabels, getMenuLanguage } from './menu-labels.js';
 
 // Commands that go to whatever has the keyboard (a text field, the save panel,
 // the diagram), so macOS needs an item with this shortcut for each of them
@@ -23,8 +24,17 @@ const settingsId = 'settings';
 const settingsAccelerator = 'Command+,';
 const themeSettingsKey = 'simpleSettings';
 
+// The layout of the menu bar that a window can ask for. With it the web app
+// leaves the update check, the window zoom and About out of Help, and the
+// window zoom is in View. Without it the menus are those of an older web app
+const macLayout = 'mac';
+
+// Zoom factors of the window, the same steps as the web app's Help menu
+const zoomSteps = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5];
+
 // Shortcuts of other items in the menu bar, an item of the editor must not take
-// them: Quit, Close, Hide, Hide Others, Full Screen, Settings and the Edit commands
+// them: Quit, Close, Hide, Hide Others, Full Screen, Settings and the Edit commands.
+// The window zoom has none, Command+0, Command+Plus and Command+Minus zoom the diagram
 const reservedAccelerators = ['Command+Q', 'Command+W', 'Command+H', 'Command+Alt+H',
 	'Command+Control+F', settingsAccelerator].concat(
 	Object.values(editCommands).map(command => command.accelerator));
@@ -64,6 +74,33 @@ export function getAccelerator(shortcut)
 function getPressId(modifierKeys, key)
 {
 	return modifierKeys.concat(modifierKeys.includes('Alt') ? [] : key).join('+');
+}
+
+// Returns the zoom factor of the window after the given one, the one before it
+// for a negative direction, or 1 (Actual Size) for 0
+export function getZoomFactor(factor, direction)
+{
+	if (direction > 0)
+	{
+		return zoomSteps.find(step => step - factor > 0.01) ?? zoomSteps[zoomSteps.length - 1];
+	}
+	else if (direction < 0)
+	{
+		return zoomSteps.findLast(step => step - factor < -0.01) ?? zoomSteps[0];
+	}
+
+	return 1;
+}
+
+// Gives the contents of a window the zoom factor of getZoomFactor for the
+// direction, nothing if they are missing or destroyed. For View ▸ Interface
+// Size and the zoom messages of the web app's Help menu, each on its own window
+export function zoomContents(contents, direction)
+{
+	if (contents != null && !contents.isDestroyed())
+	{
+		contents.zoomFactor = getZoomFactor(contents.zoomFactor, direction);
+	}
 }
 
 // Returns the press ID for a key press with Command (see before-input-event), null
@@ -181,7 +218,9 @@ export function readMenus(data)
 	}
 
 	return menus.length > 0 && menus.every(menu => menu.items != null) ?
-		{menus: menus, settings: moved.settings, blocked: data.blocked === true} : null;
+		{menus: menus, settings: moved.settings, blocked: data.blocked === true,
+			layout: data.layout === macLayout ? macLayout : null,
+			language: typeof data.language === 'string' ? getMenuLanguage(data.language) : null} : null;
 }
 
 // Describes everything that needs a new menu if it changes. The enabled and
@@ -248,7 +287,7 @@ export default class AppMenu
 		this.presses = [];
 		// {owner, command, time} of the Edit commands that the pages were asked to run
 		this.edits = [];
-		// owner (a webContents) -> {menus, structure, blocked, sheet}
+		// owner (a webContents) -> {menus, settings, layout, language, structure, blocked, sheet}
 		this.owners = new Map();
 		// The window whose menus are shown, null for the default menus
 		this.current = null;
@@ -258,27 +297,32 @@ export default class AppMenu
 		// The Settings item in the menu bar
 		this.settingsItem = null;
 		this.getAppMenu = null;
-		this.defaultMenus = null;
-		this.windowMenu = null;
+		this.getDefaultMenus = null;
+		this.getWindowMenu = null;
+		// The language of the menus that were shown last, that of the Mac until then
+		this.language = null;
 	}
 
-	// Shows the menu bar. getAppMenu(settings) returns the template of the
-	// application menu with the given Settings item, called each time the menu bar
-	// is built as its items have a state. defaultMenus are the File and Edit menus
-	// of windows that sent no menus. windowMenu is the Window menu, before Help
-	start(getAppMenu, defaultMenus, windowMenu)
+	// Shows the menu bar. The functions return templates with the given labels (see
+	// menu-labels.js) and are called each time the menu bar is built, as the labels
+	// and states of their items change. getAppMenu(settings, labels) returns the
+	// application menu with the given Settings item, getDefaultMenus(labels) the
+	// File and Edit menus of windows that sent no menus, getWindowMenu(labels) the
+	// Window menu, before Help. locale is the language of the Mac
+	start(getAppMenu, getDefaultMenus, getWindowMenu, locale)
 	{
 		this.getAppMenu = getAppMenu;
-		this.defaultMenus = defaultMenus;
-		this.windowMenu = windowMenu ?? null;
+		this.getDefaultMenus = getDefaultMenus;
+		this.getWindowMenu = getWindowMenu ?? null;
+		this.language ??= getMenuLanguage(locale);
 		this.show();
 	}
 
 	// Only registered windows can have menus
 	register(owner)
 	{
-		this.owners.set(owner, {menus: null, settings: null, structure: null, blocked: false,
-			sheet: false});
+		this.owners.set(owner, {menus: null, settings: null, layout: null, language: null,
+			structure: null, blocked: false, sheet: false});
 	}
 
 	unregister(owner)
@@ -315,8 +359,11 @@ export default class AppMenu
 
 			entry.menus = read != null ? read.menus : null;
 			entry.settings = read != null ? read.settings : null;
+			entry.layout = read != null ? read.layout : null;
+			entry.language = read != null ? read.language : null;
 			entry.blocked = read != null && read.blocked;
-			entry.structure = read != null ? getStructure(read.menus) : null;
+			// The layout adds items
+			entry.structure = read != null ? read.layout + getStructure(read.menus) : null;
 			this.ownerChanged(owner);
 		}
 	}
@@ -349,12 +396,27 @@ export default class AppMenu
 		return entry != null && entry.menus != null ? entry : null;
 	}
 
+	// The items of the desktop app are in the language of the editor, as the menus
+	// next to them, which can be set to another one than that of the Mac. Without
+	// menus (all windows are minimized) it is that of the last ones shown
+	getLanguage(entry)
+	{
+		return entry?.language ?? this.language;
+	}
+
+	// Describes everything that needs a new menu bar if it changes
+	getShownStructure(entry)
+	{
+		return this.getLanguage(entry) + (entry != null ? entry.structure : '');
+	}
+
 	// Updates the states of the items, or builds the menu bar if the items differ
 	refresh()
 	{
 		const entry = this.getEntry();
+		this.language = this.getLanguage(entry);
 
-		if ((entry != null ? entry.structure : null) !== this.shownStructure)
+		if (this.getShownStructure(entry) !== this.shownStructure)
 		{
 			this.show();
 		}
@@ -374,14 +436,17 @@ export default class AppMenu
 		if (this.getAppMenu == null) return;
 
 		const entry = this.getEntry();
-		const menu = this.menu.buildFromTemplate([this.getAppMenu(this.createSettings(entry))].concat(
-			entry != null ? this.createTemplate(entry) : this.defaultMenus.concat(this.windowMenu ?? [])));
+		const labels = getMenuLabels(this.getLanguage(entry));
+		const appMenu = this.getAppMenu(this.createSettings(entry, labels), labels);
+		const menu = this.menu.buildFromTemplate([appMenu].concat(
+			entry != null ? this.createTemplate(entry, labels) :
+				this.getDefaultMenus(labels).concat(this.getWindowMenu?.(labels) ?? [])));
 
 		// Not for shortcuts, so that an item of an open menu is always a choice
 		menu.on('menu-will-show', () => this.presses = []);
 
 		this.menu.setApplicationMenu(menu);
-		this.shownStructure = entry != null ? entry.structure : null;
+		this.shownStructure = this.getShownStructure(entry);
 		this.shownItems.clear();
 		this.settingsItem = menu.items[0].submenu.items.find(
 			menuItem => menuItem.id === settingsId) ?? null;
@@ -451,11 +516,11 @@ export default class AppMenu
 		return settings != null && this.isItemEnabled(settings.item, entry, settings.menuKey);
 	}
 
-	createSettings(entry)
+	createSettings(entry, labels)
 	{
 		return {
 			id: settingsId,
-			label: 'Settings…',
+			label: labels.settings,
 			accelerator: settingsAccelerator,
 			enabled: this.isSettingsEnabled(entry),
 			click: (menuItem, window, event) => this.clickSettings(event)
@@ -478,7 +543,7 @@ export default class AppMenu
 		}
 	}
 
-	createTemplate(entry)
+	createTemplate(entry, labels)
 	{
 		const template = entry.menus.map(item =>
 		{
@@ -490,26 +555,31 @@ export default class AppMenu
 			// the role, as macOS 26 shows an item of its own next to the role's
 			if (item.key === 'file')
 			{
-				this.addNativeItem(result.submenu, item.items, 'close', {role: 'close'});
+				this.addNativeItem(result.submenu, item.items, 'close', {role: 'close', label: labels.close});
 			}
 			else if (item.key === 'edit')
 			{
-				this.addEditItems(result.submenu, item.items);
+				this.addEditItems(result.submenu, item.items, labels);
 			}
 			else if (item.key === 'view')
 			{
-				this.addNativeItem(result.submenu, item.items, 'fullscreen', {
-					label: 'Full Screen',
+				const fullScreen = this.addNativeItem(result.submenu, item.items, 'fullscreen', {
+					label: labels.fullScreen,
 					accelerator: 'Control+Command+F',
 					click: (menuItem, window) => window?.setFullScreen(!window.isFullScreen())
 				});
+
+				if (entry.layout === macLayout)
+				{
+					this.addZoomItems(result.submenu, fullScreen, labels);
+				}
 			}
 
 			return result;
 		});
 
 		// Menus that the editor does not have
-		this.defaultMenus.forEach((menu, index) =>
+		this.getDefaultMenus(labels).forEach((menu, index) =>
 		{
 			if (!entry.menus.some(item => item.key === menu.id))
 			{
@@ -517,18 +587,36 @@ export default class AppMenu
 			}
 		});
 
-		if (this.windowMenu != null)
+		if (this.getWindowMenu != null)
 		{
 			const help = template.findIndex(menu => menu.role === 'help');
-			template.splice(help >= 0 ? help : template.length, 0, this.windowMenu);
+			template.splice(help >= 0 ? help : template.length, 0, this.createWindowMenu(entry, labels));
 		}
 
 		return template;
 	}
 
+	// Returns the Window menu. It has the window zoom, after Minimize and Zoom, if
+	// the editor has no View menu for it (hideMenus in the configuration), as the
+	// web app leaves it out of Help all the same
+	createWindowMenu(entry, labels)
+	{
+		const windowMenu = this.getWindowMenu(labels);
+
+		if (entry.layout !== macLayout || entry.menus.some(item => item.key === 'view'))
+		{
+			return windowMenu;
+		}
+
+		this.addZoomItems(windowMenu.submenu, windowMenu.submenu.find(
+			item => item.type === 'separator'), labels);
+
+		return windowMenu;
+	}
+
 	// Puts a native item in the place of the editor's item with the key, with its
 	// label, or at the end of the menu if the editor has none. Its shortcut and
-	// state are those of macOS
+	// state are those of macOS. Returns the item in the submenu
 	addNativeItem(submenu, items, key, item)
 	{
 		const index = items.findIndex(entry => entry.key === key && entry.items == null);
@@ -536,11 +624,34 @@ export default class AppMenu
 		if (index >= 0)
 		{
 			submenu[index] = Object.assign({}, item, {label: submenu[index].label});
+
+			return submenu[index];
 		}
-		else
-		{
-			this.addLast(submenu, item);
-		}
+
+		this.addLast(submenu, item);
+
+		return item;
+	}
+
+	// Adds the zoom of the window, which the web app has left out of Help with the
+	// layout of macOS, before the given item, or last without one: in View before
+	// Full Screen and in its section, as both are about the window. In a submenu, as
+	// Zoom In and Zoom Out of the diagram are in View as well. Without shortcuts,
+	// those of the window zoom in browsers zoom the diagram
+	addZoomItems(submenu, before, labels)
+	{
+		const index = before != null ? submenu.indexOf(before) : submenu.length;
+		const zoom = (direction) => (menuItem, window) => zoomContents(window?.webContents, direction);
+
+		submenu.splice(index, 0, ...(index > 0 && submenu[index - 1].type !== 'separator' ?
+			[{type: 'separator'}] : []), {
+			label: labels.interfaceSize,
+			submenu: [
+				{label: labels.actualSize, click: zoom(0)},
+				{label: labels.zoomIn, click: zoom(1)},
+				{label: labels.zoomOut, click: zoom(-1)}
+			]
+		});
 	}
 
 	// Adds an item in a section of its own at the end of a menu
@@ -556,10 +667,11 @@ export default class AppMenu
 
 	// Adds what text fields need and the editor does not have. Shortcuts of
 	// hidden items work on macOS
-	addEditItems(submenu, items)
+	addEditItems(submenu, items, labels)
 	{
 		const paste = items.findIndex(item => item.key === 'paste');
-		submenu.splice(paste >= 0 ? paste + 1 : submenu.length, 0, {role: 'pasteAndMatchStyle'});
+		submenu.splice(paste >= 0 ? paste + 1 : submenu.length, 0,
+			{role: 'pasteAndMatchStyle', label: labels.pasteAndMatchStyle});
 
 		for (const command of Object.keys(editCommands))
 		{

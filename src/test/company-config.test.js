@@ -965,7 +965,7 @@ describe('incomplete', () =>
 	});
 });
 
-// electron-store that records what is written
+// Settings store that records what is written
 function memoryStore(values = {})
 {
 	const calls = [];

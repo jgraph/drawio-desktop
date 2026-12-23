@@ -117,8 +117,8 @@ jobs:
       run: |
         # Flathub builds run offline in a sandbox; generated-sources.json
         # vendors every npm dependency and the Electron binaries with sha256
-        # hashes, all derived from the release's package-lock.json (which
-        # prepare-release regenerates from scratch for exactly this reason).
+        # hashes, all derived from the release's package-lock.json, whose every
+        # entry has its resolved URL and integrity hash (src/test/package-lock.test.js).
         pipx install "git+https://github.com/flatpak/flatpak-builder-tools.git#subdirectory=node"
         flatpak-node-generator npm desktop/package-lock.json -o flathub/generated-sources.json
 

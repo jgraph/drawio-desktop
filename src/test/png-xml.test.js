@@ -3,7 +3,7 @@
 // the test run instead of failing it
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { constants } from 'buffer';
+import { constants } from 'node:buffer';
 import { spawnSync } from 'child_process';
 import path from 'path';
 import zlib from 'zlib';

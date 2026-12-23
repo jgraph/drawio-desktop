@@ -152,7 +152,7 @@ const STORE_VALUES = [undefined, null, true, false, 'true', 'false', '', 0, 1, {
 const STORE_KEYS = ['enableSpellCheck', 'enableStoreBkp', 'isGoogleFontsEnabled', 'dontCheckUpdates'];
 
 // Stores with every value under every key, a different one for each key, and
-// no store at all (electron-store failed to start)
+// no store at all (the settings could not be read)
 function storeCases()
 {
 	const cases = [null];

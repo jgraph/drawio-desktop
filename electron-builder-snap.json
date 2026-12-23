@@ -3,7 +3,11 @@
   "copyright": "Copyright 2017-2026 draw.io Ltd",
   "asar": true,
   "files": [
-    "**/*",
+    "package.json",
+    "LICENSE",
+    "drawio/LICENSE",
+    "src/main/**/*",
+    "drawio/src/main/webapp/**/*",
     "!**/WEB-INF{,/**}",
     "!drawio/src/main/webapp/stencils/**/*.xml",
     "!drawio/src/main/webapp/shapes{,/**}",
@@ -12,6 +16,8 @@
     "!drawio/src/main/webapp/js/grapheditor{,/**}",
     "!drawio/src/main/webapp/mxgraph/src{,/**}",
     "!drawio/src/main/webapp/mxgraph/mxClient.js",
+    "!drawio/src/main/webapp/{connect,service-worker*,workbox-*}{,/**}",
+    "!drawio/src/main/webapp/js/{atlas-viewer.min.js,atlas.min.js,cryptojs,deflate,dropbox,embed*,freehand,integrate.min.js,jquery,jszip,onedrive,orgchart,reader.min.js,rough,sanitizer,simplepeer,spin,viewer-static.min.js,viewer.min.js}{,/**}",
     "!node_modules/@cantoo/pdf-lib/{cjs,dist,src,ts3.4}{,/**}",
     "!**/*.map"
   ],

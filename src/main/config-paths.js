@@ -231,7 +231,7 @@ export class ConfigPathGrants
 {
 	// confirm(owner, entries) asks the user and resolves true to allow, entries
 	// being {path, realpath} for the files not allowed before. store is
-	// electron-store or null, without it nothing is remembered across launches
+	// the settings store or null, without it nothing is remembered across launches
 	// and nothing is adopted.
 	constructor(fsImpl, store, confirm)
 	{

@@ -6,7 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import AppMenu, { getAccelerator, getEditCommand, readMenus, getStructure } from '../main/app-menu.js';
+import AppMenu, { getAccelerator, getEditCommand, readMenus, getStructure, getZoomFactor,
+	zoomContents } from '../main/app-menu.js';
+import { getMenuLabels } from '../main/menu-labels.js';
 
 // Mimics the parts of Electron's Menu that are used: items are created from the
 // template, and a click on a checkbox item toggles it before its handler runs
@@ -54,13 +56,14 @@ function fakeMenuApi()
 	};
 }
 
-const defaultMenus = [
-	{id: 'file', label: 'File', submenu: [{role: 'close'}]},
-	{id: 'edit', label: 'Edit', submenu: [{role: 'undo'}, {role: 'copy'}]}
+const getDefaultMenus = (labels) => [
+	{id: 'file', label: labels.file, submenu: [{role: 'close', label: labels.close}]},
+	{id: 'edit', label: labels.edit, submenu: [{role: 'undo', label: labels.undo},
+		{role: 'copy', label: labels.copy}]}
 ];
 
-const windowMenu = {label: 'Window', role: 'window', submenu: [{label: 'Minimize', click() {}},
-	{role: 'zoom'}]};
+const getWindowMenu = (labels) => ({label: labels.window, role: 'window', submenu: [
+	{label: labels.minimize, click() {}}, {role: 'zoom', label: labels.zoom}]});
 
 function item(key, options)
 {
@@ -89,7 +92,7 @@ function menus(options = {})
 	]};
 }
 
-function setup()
+function setup(locale)
 {
 	const menu = fakeMenuApi();
 	const runs = [];
@@ -103,8 +106,9 @@ function setup()
 	});
 
 	let builds = 0;
-	appMenu.start((settings) => ({label: 'draw.io ' + (++builds),
-		submenu: [settings, {role: 'quit'}].filter(entry => entry != null)}), defaultMenus, windowMenu);
+	appMenu.start((settings, labels) => ({label: 'draw.io ' + (++builds),
+		submenu: [settings, {role: 'quit', label: labels.quit}].filter(entry => entry != null)}),
+		getDefaultMenus, getWindowMenu, locale);
 
 	return {menu, runs, state, appMenu};
 }
@@ -155,6 +159,25 @@ function withThemeSettings(options = {})
 	return result;
 }
 
+// The menus with the layout of macOS, whose Help has no window zoom
+function withLayout(data, layout = 'mac')
+{
+	return Object.assign(data, {layout: layout});
+}
+
+// The items of a menu by label or role, '-' for separators
+function names(menu, ...path)
+{
+	return find(menu, ...path).submenu.items.map(entry => entry.role || entry.label || '-');
+}
+
+// What the menu bar shows of a template: labels, roles, shortcuts and submenus
+function outline(items)
+{
+	return items.map(entry => [entry.label ?? entry.role ?? entry.type, entry.accelerator ?? null,
+		entry.visible, entry.submenu != null ? outline(entry.submenu.items) : null]);
+}
+
 function findSettings(menu)
 {
 	return menu.items[0].submenu.items.find(entry => entry.label === 'Settings…') ?? null;
@@ -188,6 +211,62 @@ describe('getAccelerator', () =>
 		{
 			assert.equal(getAccelerator(shortcut), null);
 		}
+	});
+});
+
+describe('getZoomFactor', () =>
+{
+	test('goes to the next or the previous step of the window zoom', () =>
+	{
+		assert.equal(getZoomFactor(1, 1), 1.1);
+		assert.equal(getZoomFactor(1, -1), 0.9);
+		assert.equal(getZoomFactor(0.33, 1), 0.5);
+		assert.equal(getZoomFactor(1.3, 1), 1.5);
+		assert.equal(getZoomFactor(1.3, -1), 1.25);
+		// Within 0.01 of a step is that step
+		assert.equal(getZoomFactor(1.005, 1), 1.1);
+		assert.equal(getZoomFactor(0.995, -1), 0.9);
+	});
+
+	test('stops at the first and the last step', () =>
+	{
+		assert.equal(getZoomFactor(5, 1), 5);
+		assert.equal(getZoomFactor(8, 1), 5);
+		assert.equal(getZoomFactor(0.25, -1), 0.25);
+		assert.equal(getZoomFactor(0.1, -1), 0.25);
+		assert.equal(getZoomFactor(0.1, 1), 0.25);
+	});
+
+	test('is 1 for Actual Size', () =>
+	{
+		assert.equal(getZoomFactor(2.5, 0), 1);
+		assert.equal(getZoomFactor(0.5, 0), 1);
+	});
+});
+
+describe('zoomContents', () =>
+{
+	test('zooms the contents in the steps of getZoomFactor', () =>
+	{
+		const contents = {zoomFactor: 1, isDestroyed: () => false};
+
+		zoomContents(contents, 1);
+		zoomContents(contents, 1);
+		assert.equal(contents.zoomFactor, 1.25);
+		zoomContents(contents, -1);
+		assert.equal(contents.zoomFactor, 1.1);
+		zoomContents(contents, 0);
+		assert.equal(contents.zoomFactor, 1);
+	});
+
+	test('does nothing without contents or after they are destroyed', () =>
+	{
+		zoomContents(null, 1);
+		zoomContents(undefined, 1);
+
+		const contents = {zoomFactor: 1.5, isDestroyed: () => true};
+		zoomContents(contents, 1);
+		assert.equal(contents.zoomFactor, 1.5);
 	});
 });
 
@@ -265,6 +344,35 @@ describe('readMenus', () =>
 			null);
 	});
 
+	test('reads the layout of macOS and nothing else', () =>
+	{
+		assert.equal(readMenus(withLayout(menus())).layout, 'mac');
+		assert.equal(readMenus(menus()).layout, null);
+
+		for (const layout of ['MAC', 'win', '', 1, true, {}, ['mac'], null])
+		{
+			assert.equal(readMenus(withLayout(menus(), layout)).layout, null, JSON.stringify(layout));
+		}
+
+		assert.equal(readMenus(withLayout({menus: []})), null);
+	});
+
+	test('reads the language if it is a text', () =>
+	{
+		assert.equal(readMenus(Object.assign(menus(), {language: 'fr'})).language, 'fr');
+
+		// Only the name of a language with labels is kept, whatever a page sends
+		for (const language of ['bg', '__proto__', '-'.repeat(1000000), 'x'.repeat(1000000)])
+		{
+			assert.equal(readMenus(Object.assign(menus(), {language: language})).language, 'en');
+		}
+
+		for (const language of [undefined, null, 1, {}, ['fr']])
+		{
+			assert.equal(readMenus(Object.assign(menus(), {language: language})).language, null);
+		}
+	});
+
 	test('keeps roles and other options of Electron out', () =>
 	{
 		const read = readMenus({menus: [item('file', {role: 'quit', items: [item('a',
@@ -330,9 +438,105 @@ describe('AppMenu', () =>
 		appMenu.update(owner, menus());
 		assert.equal(menu.shown.length, 0);
 
-		appMenu.start(() => ({label: 'draw.io', submenu: []}), defaultMenus);
+		appMenu.start(() => ({label: 'draw.io', submenu: []}), getDefaultMenus);
 		assert.equal(menu.shown.length, 1);
 		assert.notEqual(find(show(menu), 'View'), null);
+	});
+
+	// The labels of the items that are not the editor's
+	const own = (menu) =>
+	{
+		const windowMenu = find(show(menu), 'window');
+
+		return show(menu).items[0].submenu.items.concat(windowMenu, windowMenu.submenu.items).map(
+			entry => entry.label);
+	};
+
+	const english = ['Settings…', 'Quit draw.io', 'Window', 'Minimize', 'Zoom'];
+	const french = ['Réglages…', 'Quitter draw.io', 'Fenêtre', 'Minimiser', 'Réduire/agrandir'];
+
+	test('has its own items in the language of the Mac until a window sends its menus', () =>
+	{
+		assert.deepEqual(own(setup().menu), english);
+		assert.deepEqual(own(setup('fr').menu), french);
+
+		const {menu, appMenu} = setup('fr');
+		const owner = {};
+		assert.deepEqual(show(menu).items.map(entry => entry.label),
+			['draw.io 1', 'Fichier', 'Édition', 'Fenêtre']);
+
+		// An older web app does not say its language
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, menus());
+		assert.deepEqual(own(menu), french);
+	});
+
+	test('has its own items in the language of the editor, not of the Mac', () =>
+	{
+		const {menu, appMenu} = setup('fr');
+		const owner = {};
+		const send = (language) => appMenu.update(owner, Object.assign(withLayout(menus()), {language: language}));
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		send('en');
+		assert.deepEqual(own(menu), english);
+		assert.deepEqual(names(show(menu), 'View', 'Interface Size'), ['Actual Size', 'Zoom In', 'Zoom Out']);
+		assert.equal(find(show(menu), 'Edit', 'pasteAndMatchStyle').label, 'Paste and Match Style');
+
+		// The same menus in another language are another menu bar
+		send('de');
+		assert.deepEqual(names(show(menu), 'View', 'Größe der Oberfläche'),
+			['Originalgröße', 'Vergrößern', 'Verkleinern']);
+		assert.equal(find(show(menu), 'Edit', 'pasteAndMatchStyle').label, 'Einsetzen und Stil anpassen');
+
+		// The labels of the editor stay
+		assert.equal(find(show(menu), 'File', 'close').label, 'Fermer');
+		assert.notEqual(find(show(menu), 'View', 'Plein écran'), null);
+
+		const count = menu.shown.length;
+		send('de');
+		assert.equal(menu.shown.length, count);
+
+		// Bulgarian has none, and French next to it would be a third language
+		send('bg');
+		assert.deepEqual(own(menu), english);
+	});
+
+	test('keeps the language of the editor while no window has the focus', () =>
+	{
+		const {menu, appMenu} = setup('fr');
+		const [owner, other] = [{}, {}];
+
+		appMenu.register(owner);
+		appMenu.register(other);
+		appMenu.focus(owner);
+		appMenu.update(owner, Object.assign(menus(), {language: 'en'}));
+		appMenu.blur(owner);
+		assert.deepEqual(own(menu), english);
+		appMenu.focus(other);
+		assert.deepEqual(own(menu), english);
+
+		// Each window has its own (lang in the URL)
+		appMenu.update(other, Object.assign(menus(), {language: 'fr'}));
+		assert.deepEqual(own(menu), french);
+		appMenu.focus(owner);
+		assert.deepEqual(own(menu), english);
+	});
+
+	test('labels what the editor does not have', () =>
+	{
+		const {menu, appMenu} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, {language: 'fr', menus: [item('file', {label: 'Fichier', items: [item('new')]}),
+			item('view', {label: 'Affichage', items: [item('grid')]})]});
+		assert.equal(find(show(menu), 'Fichier', 'close').label, 'Fermer la fenêtre');
+		assert.notEqual(find(show(menu), 'Affichage', 'Plein écran'), null);
+		assert.deepEqual(find(show(menu), 'Édition').submenu.items.map(entry => entry.label), ['Annuler', 'Copier']);
 	});
 
 	test('ignores windows that are not registered', () =>
@@ -354,17 +558,177 @@ describe('AppMenu', () =>
 		appMenu.focus(owner);
 		appMenu.update(owner, menus());
 
-		const names = (...path) => find(show(menu), ...path).submenu.items.map(
-			entry => entry.role || entry.label || '-');
-
-		assert.deepEqual(names('File'), ['new', '-', 'close']);
-		assert.deepEqual(names('Edit'), ['undo', 'redo', 'cut', 'copy', 'paste',
+		assert.deepEqual(names(show(menu), 'File'), ['new', '-', 'close']);
+		assert.deepEqual(names(show(menu), 'Edit'), ['undo', 'redo', 'cut', 'copy', 'paste',
 			'pasteAndMatchStyle', 'delete', 'duplicate', 'selectAll']);
-		assert.deepEqual(names('View'), ['grid', 'units', '-', 'Plein écran']);
-		assert.deepEqual(names('Window'), ['Minimize', 'zoom']);
+		assert.deepEqual(names(show(menu), 'View'), ['grid', 'units', '-', 'Plein écran']);
+		assert.deepEqual(names(show(menu), 'Window'), ['Minimize', 'zoom']);
 		assert.equal(find(show(menu), 'Help').role, 'help');
 		assert.equal(find(show(menu), 'View').role, undefined);
 		assert.equal(find(show(menu), 'Window').role, 'window');
+	});
+
+	test('keeps the menus of today without the layout of macOS', () =>
+	{
+		const {menu, appMenu} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, withThemeSettings());
+		const today = outline(show(menu).items.slice(1));
+
+		assert.equal(JSON.stringify(today).includes('Interface Size'), false);
+
+		// A layout that the desktop does not know is none
+		for (const layout of ['win', 'MAC', null])
+		{
+			appMenu.update(owner, withLayout(withThemeSettings(), layout));
+			assert.deepEqual(outline(show(menu).items.slice(1)), today, String(layout));
+		}
+
+		appMenu.update(owner, withLayout(withThemeSettings()));
+		assert.notDeepEqual(outline(show(menu).items.slice(1)), today);
+	});
+
+	test('adds the window zoom to View with the layout of macOS', () =>
+	{
+		const {menu, appMenu, runs} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, menus());
+		const count = menu.shown.length;
+
+		// Another menu bar, as the structure is the same
+		appMenu.update(owner, withLayout(menus()));
+		assert.equal(menu.shown.length, count + 1);
+
+		// In the section of Full Screen, in a submenu next to the editor's zoom
+		assert.deepEqual(names(show(menu), 'View'), ['grid', 'units', '-', 'Interface Size',
+			'Plein écran']);
+		assert.deepEqual(names(show(menu), 'View', 'Interface Size'),
+			['Actual Size', 'Zoom In', 'Zoom Out']);
+		assert.equal(find(show(menu), 'View', 'Interface Size').id, undefined);
+
+		// The other menus are those of today
+		assert.deepEqual(names(show(menu), 'File'), ['new', '-', 'close']);
+		assert.deepEqual(names(show(menu), 'Help'), ['v1']);
+		assert.deepEqual(names(show(menu), 'Window'), ['Minimize', 'zoom']);
+
+		// The zoom of the focused window, also while the page has a dialog
+		appMenu.update(owner, withLayout(menus({blocked: true})));
+		appMenu.setSheet(owner, true);
+		const contents = {zoomFactor: 1, isDestroyed: () => false};
+		const window = {webContents: contents};
+		const click = (name) => find(show(menu), 'View', 'Interface Size', name).click({}, window);
+
+		click('Zoom In');
+		click('Zoom In');
+		assert.equal(contents.zoomFactor, 1.25);
+		click('Zoom Out');
+		assert.equal(contents.zoomFactor, 1.1);
+		click('Actual Size');
+		assert.equal(contents.zoomFactor, 1);
+		click('Zoom Out');
+		assert.equal(contents.zoomFactor, 0.9);
+		assert.equal(find(show(menu), 'View', 'Interface Size', 'Zoom In').enabled, true);
+		assert.deepEqual(runs, []);
+
+		// Without a window, or after it is closed
+		find(show(menu), 'View', 'Interface Size', 'Zoom In').click({});
+		contents.isDestroyed = () => true;
+		click('Zoom In');
+		assert.equal(contents.zoomFactor, 0.9);
+
+		// Without it again
+		appMenu.update(owner, menus());
+		assert.deepEqual(names(show(menu), 'View'), ['grid', 'units', '-', 'Plein écran']);
+	});
+
+	test('adds the window zoom with Full Screen where the editor has none', () =>
+	{
+		const {menu, appMenu} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+
+		appMenu.update(owner, withLayout({menus: [item('view', {label: 'View',
+			items: [item('grid'), item('readOnly'), item('fullscreen', {label: 'Plein écran'})]})]}));
+		assert.deepEqual(names(show(menu), 'View'), ['grid', 'readOnly', '-', 'Interface Size',
+			'Plein écran']);
+
+		appMenu.update(owner, withLayout({menus: [item('view', {label: 'View', items: [item('grid')]})]}));
+		assert.deepEqual(names(show(menu), 'View'), ['grid', '-', 'Interface Size', 'Full Screen']);
+
+		appMenu.update(owner, withLayout({menus: [item('view', {label: 'View', items: []})]}));
+		assert.deepEqual(names(show(menu), 'View'), ['Interface Size', 'Full Screen']);
+	});
+
+	test('has the window zoom in the Window menu if the editor has no View', () =>
+	{
+		const {menu, appMenu, runs} = setup();
+		const owner = {};
+		const withoutView = () => ({menus: [item('file', {label: 'File', items: [item('new')]}),
+			item('help', {label: 'Help', items: [item('v1')]})]});
+		const count = () => JSON.stringify(outline(show(menu).items)).split('Interface Size').length - 1;
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, withLayout(withoutView()));
+		assert.equal(find(show(menu), 'View'), null);
+		assert.deepEqual(names(show(menu), 'Window'), ['Minimize', 'zoom', '-', 'Interface Size']);
+		assert.deepEqual(names(show(menu), 'Window', 'Interface Size'), ['Actual Size', 'Zoom In', 'Zoom Out']);
+		assert.equal(find(show(menu), 'Window').role, 'window');
+
+		const contents = {zoomFactor: 1, isDestroyed: () => false};
+		find(show(menu), 'Window', 'Interface Size', 'Zoom In').click({}, {webContents: contents});
+		assert.equal(contents.zoomFactor, 1.1);
+		assert.deepEqual(runs, []);
+
+		// Only there, and only once
+		appMenu.update(owner, withLayout(menus()));
+		assert.deepEqual(names(show(menu), 'Window'), ['Minimize', 'zoom']);
+		assert.equal(count(), 1);
+		appMenu.update(owner, withLayout(withoutView()));
+		assert.equal(count(), 1);
+
+		// Without the layout it is in Help of the web app
+		appMenu.update(owner, withoutView());
+		assert.equal(count(), 0);
+
+		// After Minimize and Zoom, in a section of its own
+		appMenu.start(() => ({label: 'draw.io', submenu: []}), getDefaultMenus, () => ({label: 'Window', role: 'window',
+			submenu: [{label: 'Minimize'}, {role: 'zoom'}, {type: 'separator'}, {role: 'front'}]}));
+		appMenu.update(owner, withLayout(withoutView()));
+		assert.deepEqual(names(show(menu), 'Window'),
+			['Minimize', 'zoom', '-', 'Interface Size', '-', 'front']);
+
+		// Without a Window menu there is no place for it
+		appMenu.start(() => ({label: 'draw.io', submenu: []}), getDefaultMenus);
+		assert.equal(count(), 0);
+	});
+
+	test('leaves the shortcuts of the diagram zoom to the editor', () =>
+	{
+		const {menu, appMenu} = setup();
+		const owner = {};
+
+		appMenu.register(owner);
+		appMenu.focus(owner);
+		appMenu.update(owner, withLayout({menus: [item('view', {label: 'View', items: [
+			item('zoomIn', {shortcut: '⌘ + / Ctrl+Mousewheel'}), item('zoomOut', {shortcut: '⌘ - / Ctrl+Mousewheel'}),
+			item('zoom', {items: [item('customZoom', {shortcut: '⌘+0'})]}),
+			item('fullscreen', {label: 'Plein écran'})]})]}));
+
+		assert.equal(find(show(menu), 'View', 'zoom', 'customZoom').accelerator, 'Command+0');
+
+		for (const name of ['Actual Size', 'Zoom In', 'Zoom Out'])
+		{
+			assert.equal(find(show(menu), 'View', 'Interface Size', name).accelerator, undefined, name);
+		}
 	});
 
 	test('has the native Close and Full Screen in place of the editor\'s', () =>
@@ -430,7 +794,7 @@ describe('AppMenu', () =>
 		assert.deepEqual(show(menu).items.map(entry => entry.label),
 			['draw.io 2', 'File', 'Edit', 'Window']);
 		assert.deepEqual(find(show(menu), 'Edit').submenu.items.map(entry =>
-			[entry.label || entry.role, entry.visible]), [['undo', true], ['pasteAndMatchStyle', true],
+			[entry.label || entry.role, entry.visible]), [['undo', true], ['Paste and Match Style', true],
 			['redo', false], ['cut', false], ['copy', false], ['paste', false], ['selectAll', false]]);
 
 		appMenu.update(owner, {menus: [item('view', {label: 'View', items: [item('grid')]})]});
@@ -1083,6 +1447,145 @@ describe('electron.js', () =>
 
 	test('puts Settings into the application menu', () =>
 	{
-		assert.match(source, /appMenu\.start\(\(settings\) => \(\{\s+label: app\.name,\s+submenu: \[[\s\S]*?\n\t+settings,\n[\s\S]*?\{ role: 'quit' \}/);
+		assert.match(source, /appMenu\.start\(\(settings, labels\) => \(\{\s+label: app\.name,\s+submenu: \[[\s\S]*?\n\t+settings,\n[\s\S]*?\{ role: 'quit', label: labels\.quit \}/);
+	});
+
+	test('takes the labels of its items from menu-labels.js, in the language of the Mac at first', () =>
+	{
+		const start = source.match(/\n\t\tappMenu\.start\([\s\S]*?\n\t\t\}\), app\.getLocale\(\)\);\n/)[0] +
+			source.match(/\n\tfunction getUpdateItems\(labels\)\n\t\{\n[\s\S]*?\n\t\}\n/)[0];
+		const keys = Object.keys(getMenuLabels('en'));
+		const used = Array.from(start.matchAll(/\blabel: ([^,\n}]+?)(?=,|\n| \})/g), match => match[1]);
+
+		assert.equal(used.filter(label => label === 'app.name').length, 1);
+
+		for (const label of used.filter(label => label !== 'app.name'))
+		{
+			assert.ok(label.startsWith('labels.') && keys.includes(label.substring(7)), label);
+		}
+
+		// Each with its own label, as a role without one has Electron's English label
+		assert.deepEqual(Array.from(start.matchAll(/\brole: '(\w+)'(?:, label: labels\.(\w+) \})?/g),
+			match => [match[1], match[2]]), [['about', 'about'], ['services', 'services'], ['hide', 'hide'],
+			['hideothers', 'hideOthers'], ['unhide', 'showAll'], ['quit', 'quit'], ['close', 'close'],
+			['undo', 'undo'], ['redo', 'redo'], ['cut', 'cut'], ['copy', 'copy'], ['paste', 'paste'],
+			['pasteAndMatchStyle', 'pasteAndMatchStyle'], ['selectAll', 'selectAll'], ['window', undefined],
+			['zoom', 'zoom'], ['front', 'front']]);
+
+		for (const item of [/label: labels\.window,\n\t+role: 'window'/, /label: labels\.minimize,\n\t+click: .*minimize\(\)/,
+			/id: 'file',\n\t+label: labels\.file,/, /id: 'edit',\n\t+label: labels\.edit,/,
+			/id: 'checkForUpdates',\n\t+label: labels\.checkForUpdates,/, /id: 'restartToUpdate',\n\t+label: labels\.restartToUpdate,/,
+			/id: 'autoCheckForUpdates',\n\t+label: labels\.autoUpdate,/])
+		{
+			assert.match(start, item);
+		}
+	});
+
+	test('offers the layout of macOS to the web app where it sends its menus', () =>
+	{
+		assert.match(source, /\.\.\.\(isMac \? \{'appMenu': 1, 'appMenuLayout': 'mac'\} : \{\}\)/);
+	});
+
+	// zoomSender as it is in electron.js
+	const zoomSenderSource = source.match(/\n\tfunction zoomSender\(e, direction\)\n\t\{\n[\s\S]*?\n\t\};?\n/)[0];
+
+	test('zooms the window that sent a zoom message of the Help menu, in the steps of the menu bar', () =>
+	{
+		assert.match(source, /import AppMenu, \{ zoomContents \} from '\.\/app-menu\.js';/);
+		assert.match(source, /\n\tipcMain\.on\('zoomIn', \(e\) => zoomSender\(e, 1\)\);\n/);
+		assert.match(source, /\n\tipcMain\.on\('zoomOut', \(e\) => zoomSender\(e, -1\)\);\n/);
+		assert.match(source, /\n\tipcMain\.on\('resetZoom', \(e\) => zoomSender\(e, 0\)\);\n/);
+		assert.equal(source.match(/ipcMain\.on\('(zoomIn|zoomOut|resetZoom)'/g).length, 3);
+		// Not the first window: after it was closed, its webContents threw
+		assert.doesNotMatch(zoomSenderSource, /\bwin\b/);
+	});
+
+	const zoomSender = new Function('validateSender', 'zoomContents',
+		zoomSenderSource + '\nreturn zoomSender;')(
+		(frame) => frame != null && frame.url.startsWith('file:///app/'), zoomContents);
+	const window = (zoomFactor) => ({zoomFactor, destroyed: false, isDestroyed()
+	{
+		return this.destroyed;
+	}});
+	const editor = {url: 'file:///app/index.html?dev=0'};
+
+	test('zooms only the window that sent the message', () =>
+	{
+		const sender = window(1);
+
+		zoomSender({senderFrame: editor, sender}, 1);
+		zoomSender({senderFrame: editor, sender}, 1);
+		assert.equal(sender.zoomFactor, 1.25);
+		zoomSender({senderFrame: editor, sender}, -1);
+		assert.equal(sender.zoomFactor, 1.1);
+		zoomSender({senderFrame: editor, sender}, 0);
+		assert.equal(sender.zoomFactor, 1);
+	});
+
+	test('ignores zoom messages from other pages and destroyed windows', () =>
+	{
+		const sender = window(1);
+
+		zoomSender({senderFrame: {url: 'https://example.com/'}, sender}, 1);
+		zoomSender({senderFrame: {url: 'file:///other/index.html'}, sender}, 1);
+		zoomSender({senderFrame: null, sender}, 1);
+		assert.equal(sender.zoomFactor, 1);
+
+		sender.destroyed = true;
+		zoomSender({senderFrame: editor, sender}, 1);
+		assert.equal(sender.zoomFactor, 1);
+	});
+
+	// setUpdateIntervalFn as it is in electron.js, with a dialog and a store that
+	// record what they get
+	const setUpdateIntervalSource = source.match(
+		/\n\tfunction setUpdateIntervalFn\(menuItem, window\)\n\t\{\n[\s\S]*?\n\t\}\n/)[0];
+	const askInterval = async (window) =>
+	{
+		const boxes = [];
+		const stored = {};
+		const dialog = {showMessageBox: (...args) =>
+		{
+			boxes.push(args);
+
+			return Promise.resolve({response: 1});
+		}};
+		const store = {get: () => undefined, set: (key, value) => stored[key] = value};
+		const setUpdateIntervalFn = new Function('dialog', 'store', 'DEFAULT_UPDATE_CHECK_HOURS',
+			setUpdateIntervalSource + '\nreturn setUpdateIntervalFn;')(dialog, store, 24);
+
+		setUpdateIntervalFn({label: 'Set Update Check Interval…'}, window);
+		await new Promise(resolve => setImmediate(resolve));
+
+		return {boxes, stored};
+	};
+
+	test('asks for the update check interval in a sheet of the window the menu bar was used in', async () =>
+	{
+		assert.match(source, /label: labels\.updateInterval,\n\t+click: setUpdateIntervalFn\n/);
+		// Not the first window: it took the sheet, and once it was closed the
+		// question held the main process until answered
+		assert.doesNotMatch(setUpdateIntervalSource, /\bwin\b/);
+
+		const window = {isDestroyed: () => false};
+		const {boxes, stored} = await askInterval(window);
+		assert.equal(boxes.length, 1);
+		assert.equal(boxes[0].length, 2);
+		assert.equal(boxes[0][0], window);
+		assert.equal(boxes[0][1].title, 'Update Check Interval');
+		assert.deepEqual(boxes[0][1].buttons, ['24 hours', '48 hours', '72 hours', '1 week', 'Cancel']);
+		assert.deepEqual(stored, {updateCheckIntervalHours: 48});
+	});
+
+	test('asks for the update check interval without a parent if no window is focused', async () =>
+	{
+		for (const window of [undefined, null, {isDestroyed: () => true}])
+		{
+			const {boxes, stored} = await askInterval(window);
+			assert.equal(boxes.length, 1);
+			assert.equal(boxes[0].length, 1);
+			assert.equal(boxes[0][0].title, 'Update Check Interval');
+			assert.deepEqual(stored, {updateCheckIntervalHours: 48});
+		}
 	});
 });

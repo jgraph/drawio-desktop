@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { O_NOFOLLOW, lexists, isSymbolicLink, listExportFiles, openExportFile } from '../main/export-files.js';
+import { O_NOFOLLOW, lexists, isSymbolicLink, listExportFiles, getExportFileName, getUnusedFileName,
+	openExportFile } from '../main/export-files.js';
 
 const exts = ['.drawio', '.xml', '.csv', '.png'];
 
@@ -169,6 +170,40 @@ describe('listExportFiles', () =>
 
 // ─── lexists / isSymbolicLink ────────────────────────────────────────────────
 
+describe('getExportFileName', () =>
+{
+	const input = path.join('in', 'plan.drawio');
+
+	test('a typed -o file name is used as given', () =>
+	{
+		assert.equal(getExportFileName(input, 'pdf', 'sample.pdf', false), 'sample.pdf');
+		assert.equal(getExportFileName(input, 'pdf', path.join('out', 'report.v2'), false), path.join('out', 'report.v2'));
+	});
+
+	test('the input name goes into the -o folder with the extension of the format', () =>
+	{
+		assert.equal(getExportFileName(input, 'pdf', 'out', true), path.join('out', 'plan.pdf'));
+		assert.equal(getExportFileName(input, 'svg', '.', true), 'plan.svg');
+	});
+
+	test('the output goes next to the input file without -o', () =>
+	{
+		for (const output of [null, undefined, ''])
+		{
+			assert.equal(getExportFileName(input, 'png', output, false), path.join('in', 'plan.png'));
+		}
+
+		assert.equal(getExportFileName('plan.drawio', 'png', null, false), 'plan.png');
+	});
+
+	test('only the last extension of the input name is replaced', () =>
+	{
+		assert.equal(getExportFileName('plan.drawio.png', 'pdf', null, false), 'plan.drawio.pdf');
+		assert.equal(getExportFileName('v1.2', 'pdf', null, false), 'v1.pdf');
+		assert.equal(getExportFileName('plan', 'pdf', null, false), 'plan.pdf');
+	});
+});
+
 describe('lexists', () =>
 {
 	test('regular and missing files', () =>
@@ -183,6 +218,39 @@ describe('lexists', () =>
 
 		assert.equal(fs.existsSync(path.join(root, 'broken.drawio')), false);
 		assert.equal(lexists(path.join(root, 'broken.drawio')), true);
+	});
+});
+
+describe('getUnusedFileName', () =>
+{
+	test('a free name is returned as given', () =>
+	{
+		assert.equal(getUnusedFileName('./no-such-file.pdf'), './no-such-file.pdf');
+	});
+
+	test('counts up to the first free name', () =>
+	{
+		const dir = path.join(tmp, 'unused.d');
+		const name = path.join(dir, 'plan.v1.pdf');
+
+		write(name, 'a');
+		assert.equal(getUnusedFileName(name), path.join(dir, 'plan.v1-1.pdf'));
+
+		write(path.join(dir, 'plan.v1-1.pdf'), 'b');
+		assert.equal(getUnusedFileName(name), path.join(dir, 'plan.v1-2.pdf'));
+
+		write(path.join(dir, 'plan'), 'c');
+		assert.equal(getUnusedFileName(path.join(dir, 'plan')), path.join(dir, 'plan-1'));
+	});
+
+	test('a dangling link takes its name', (t) =>
+	{
+		if (!canLink) return t.skip('cannot create symbolic links');
+
+		const name = path.join(tmp, 'unused-link.pdf');
+
+		link('missing.pdf', name);
+		assert.equal(getUnusedFileName(name), path.join(tmp, 'unused-link-1.pdf'));
 	});
 });
 

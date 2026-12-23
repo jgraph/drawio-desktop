@@ -1,4 +1,4 @@
-import { constants } from 'buffer';
+import { constants } from 'node:buffer';
 import zlib from 'zlib';
 
 // The longest zTXt text that can be read: toString fails past it, as every writer

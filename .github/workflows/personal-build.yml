@@ -33,7 +33,8 @@ jobs:
           sed -ie 's/"asar": true,/"asar": true,\n"productName": "drawio",/' electron-builder-linux-mac.json
       - name: Build
         run: |
-          npm ci
+          # The peer-only packages are electron-builder's Squirrel.Windows target, which no config builds
+          npm ci --omit=peer
           # disableUpdate stops the app replacing itself with the official
           # (unmodified) release via auto-update
           npm run sync -- disableUpdate

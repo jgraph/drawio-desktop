@@ -85,6 +85,35 @@ export function listExportFiles(dir, recursive, exts, onSkipLink)
 	return files;
 }
 
+// Returns the output file name for inputFile: the typed -o file name as given,
+// or the name of the input file with the format as its extension, in the -o
+// folder if output is one (isFolder), and next to the input file without -o
+export function getExportFileName(inputFile, format, output, isFolder)
+{
+	if (output && !isFolder)
+	{
+		return output;
+	}
+
+	return path.join(output || path.dirname(inputFile),
+		path.basename(inputFile, path.extname(inputFile))) + '.' + format;
+}
+
+// Returns fileName, or if there is a file or a link of that name, the first
+// free name with a counter before the extension (--check)
+export function getUnusedFileName(fileName)
+{
+	const ext = path.extname(fileName);
+	let result = fileName;
+
+	for (let counter = 1; lexists(result); counter++)
+	{
+		result = path.join(path.dirname(fileName), path.basename(fileName, ext)) + '-' + counter + ext;
+	}
+
+	return result;
+}
+
 // Opens fileName for writing, creating or truncating it. Unless followLink is
 // set, a symbolic link at fileName, dangling or not, fails with ELOOP instead
 // of being written through: the lstat check covers Windows, which has no
