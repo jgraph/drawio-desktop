@@ -14,7 +14,8 @@ export function readPngXml(buffer, maxInflatedLength = MAX_INFLATED_LENGTH)
 {
 	var offset = 8; // Skip PNG signature
 
-	while (offset < buffer.length)
+	// Fewer than 8 bytes are not a whole chunk header (length + type)
+	while (offset + 8 <= buffer.length)
 	{
 		var length = buffer.readUInt32BE(offset);
 		offset += 4;

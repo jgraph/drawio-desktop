@@ -114,6 +114,66 @@ describe('readPngXml', () =>
 		assert.equal(readInChild(cut(0xffffffff)), null);
 	});
 
+	test('returns null for a chunk header cut at any byte', () =>
+	{
+		const header = rawChunk(4, 'tEXt').subarray(0, 8);
+
+		// Straight after the signature, after a chunk and after IEND
+		for (const before of [png(), png(ihdr), png(ihdr, iend)])
+		{
+			for (let length = 0; length <= header.length; length++)
+			{
+				assert.equal(readPngXml(Buffer.concat([before, header.subarray(0, length)])), null,
+					length + ' header bytes after ' + before.length);
+			}
+		}
+	});
+
+	test('reads a file cut at any byte once the diagram is complete', () =>
+	{
+		const data = Buffer.concat([key, zlib.deflateSync(encodeURIComponent(xml))]);
+
+		for (const diagram of [chunk('tEXt', text), chunk('zTXt', data)])
+		{
+			const file = png(ihdr, diagram, iend);
+			const complete = png(ihdr, diagram).length - 4; // The CRC is not read
+
+			for (let length = 0; length <= file.length; length++)
+			{
+				assert.equal(readPngXml(file.subarray(0, length)), (length < complete) ? null : xml,
+					length + ' of ' + file.length + ' bytes');
+			}
+		}
+	});
+
+	test('returns null for a length past the end of the file', () =>
+	{
+		// Only the CRC of rawChunk follows the header, so 5 is one byte too long
+		for (const length of [5, 6, 0x7fffffff, 0x80000000, 0xfffffff4, 0xffffffff])
+		{
+			for (const type of ['IDAT', 'tEXt', 'zTXt'])
+			{
+				assert.equal(readInChild(png(ihdr, rawChunk(length, type))), null, length + ' ' + type);
+			}
+		}
+	});
+
+	test('returns null for an empty file and for data that is not a PNG', () =>
+	{
+		const files = [Buffer.alloc(0), Buffer.from('a'), Buffer.from('not a PNG file'), Buffer.from(xml),
+			Buffer.from('%PDF-1.7\n%%EOF\n'), Buffer.from('ffd8ffe000104a46494600', 'hex')];
+
+		for (let length = 0; length <= 64; length++)
+		{
+			files.push(Buffer.alloc(length), Buffer.alloc(length, 0xff));
+		}
+
+		for (const file of files)
+		{
+			assert.equal(readPngXml(file), null, file.toString('hex'));
+		}
+	});
+
 	describe('inflate limit', () =>
 	{
 		// Spans several zlib output chunks. The default limit is only checked
